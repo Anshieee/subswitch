@@ -1,8 +1,10 @@
 # SUB/SWITCH
 
+**The only deterministic, replayable failover proxy.** Every other gateway asserts; SUB/SWITCH proves.
+
 Pool your free-tier Gemini, Groq, OpenRouter, and Ollama keys behind one OpenAI-compatible endpoint. Survive `429`s without touching your client code.
 
-Zero-dependency (**Node >= 20**, **no `node_modules/`**), MIT-licensed LLM failover proxy and routing switchboard with zero database and zero telemetry.
+Zero-dependency (**Node >= 20**, **Node >= 22 recommended** — Node 20 is EOL; **no `node_modules/`**), MIT-licensed LLM failover proxy and routing switchboard with zero database and zero telemetry.
 
 > **Note:** Not affiliated with the `subswitch` npm package by `dean0x` (subscription-routing proxy for Claude Code/Codex).
 
@@ -114,6 +116,8 @@ It creates an unprivileged `subswitch` system user, installs the repo under `/op
 - **Verify hash-chained audit log:** Run `node src/server.mjs --verify-audit [path] [--json]` (exits `0` valid, `1` tampered/broken, `2` unreadable/corrupt).
 - **Replay captured routing logs:** Run `node src/server.mjs --replay <captured.jsonl>` to dry-run historical requests against your current config (see `tests/golden/`).
 - **Continuity heuristic (CPR & CLO):** Failover requests compute a structural lexical-overlap CPR heuristic and measured failover latency overhead (CLO); see [docs/continuity-heuristic.md](docs/continuity-heuristic.md).
+- **Determinism & replay:** Every routing decision is falsifiable offline via `--replay --json`; see [docs/determinism.md](docs/determinism.md) and [docs/comparison.md](docs/comparison.md).
+- **Open Responses API (`POST /v1/responses`):** Supported surface and intentional stateless deviations are documented in [docs/responses-deviations.md](docs/responses-deviations.md).
 - **Safe config reloads:** Dashboard edits write atomically (temp-file rename) and hot-reload without clearing active provider cooldowns.
 - **v3.1 Dashboard (`Live`, `Routes`, `Connect`, `⚙ System`):** Pinned health/cooldown bar, drag-and-drop & keyboard route target reordering with semantic Save diff (persisting directly via flat `POST /api/config`, plus auth-gated `GET /api/config`), inline Advanced route policy controls (`continuityPolicy`, `sessionAffinity`, `maxAttempts`, cost rails), 15-minute inline SVG latency sparklines, 10-second Undo toast for clearing cooldowns in `System → Health`, one-click client snippet tabs (`OpenAI SDK Python/Node`, `curl`, coding agents, Home Assistant), slide-over **Request Inspector** (`explainRequest` summary + Timeline/Headers/Bodies/Trace wired from Monitor `Inspect` buttons), admission queue stats, tool-call **Ledger** (`Orphans only` filter + manual resolve), and **Verify chain** audit check. Legacy `<div class="container">` dashboard markup coexists with the v3 overlay (differentiated via the **Full Config** modal button for providers, API keys, SMTP alerts, and patch rules).
 - **Quota-aware cooldowns & caller attribution:** Daily/per-day quota 429s (`RPD`/`TPD`, `per day`, `daily limit`) classify as `QUOTA_EXHAUSTED` (`quotaWindow: 'daily'`) with configurable `quotaCooldownMs` fallback (default `1h`) and `maxQuotaCooldownMs` cap (default `24h`) when honoring `Retry-After` / `retryDelay`, while transient/per-minute `RATE_LIMIT` errors preserve the 1s–1h cap with 0–15% positive jitter. Shared-lane `rate_limit` and `failover` events include a lightweight, sanitized caller label (`x-switch-client` header first, falling back to safe `User-Agent` prefix — zero IP/body inspection).

@@ -1,0 +1,33 @@
+[
+  {
+    "id": "json-contract",
+    "description": "Returns valid JSON matching a strict two-field schema.",
+    "messages": [
+      { "role": "user", "content": "Return ONLY JSON: {\"ok\":true,\"code\":200}" }
+    ],
+    "response_format": { "type": "json_object" },
+    "expectJsonSchema": {
+      "type": "object",
+      "required": ["ok", "code"],
+      "properties": {
+        "ok": { "type": "boolean" },
+        "code": { "type": "integer" }
+      },
+      "additionalProperties": false
+    },
+    "expectFinishReason": "stop",
+    "maxTokens": 64
+  },
+  {
+    "id": "exact-token",
+    "description": "Contains exact sentinel token without refusal.",
+    "messages": [
+      { "role": "user", "content": "Reply with the single word: PONG" }
+    ],
+    "expectRegex": "PONG",
+    "expectFinishReason": "stop",
+    "minOutputTokens": 1,
+    "maxOutputTokens": 32,
+    "maxTokens": 32
+  }
+]

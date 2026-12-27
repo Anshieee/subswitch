@@ -29,6 +29,7 @@ export function normalizeCascadeConfig(raw = {}) {
     rawList.map((v) => String(v || '').trim().toLowerCase()).filter((v) => validCodes.has(v))
   ));
   return {
+    ...(src.enabled === true ? { enabled: true } : {}),
     escalateOn,
     escalateOnLengthWhenStructured: src.escalateOnLengthWhenStructured !== false,
     maxEscalations: Number.isFinite(Number(src.maxEscalations)) && Number(src.maxEscalations) >= 0

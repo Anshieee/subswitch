@@ -56,7 +56,7 @@ import {
   createChatToResponsesStreamTranslator,
 } from './responses_ir.mjs';
 
-const APP_VERSION = '3.8.1';
+const APP_VERSION = '3.8.2';
 
 const ALLOWED_OPENAI_CHAT_FIELDS = new Set([
   'model',
@@ -2367,7 +2367,7 @@ export function createSwitchProxy({
     let lastErrorBody = JSON.stringify({ error: { message: `All upstream targets failed for lane "${lane.id}"` } });
     let lastContentType = 'application/json';
     const requestPreview = buildRequestPreview(payload);
-    const isCascadeLane = lane.strategy === 'cascade';
+    const isCascadeLane = lane.strategy === 'cascade' || lane.cascade?.enabled === true;
     const cascadeMaxEscalations = isCascadeLane && Number.isFinite(Number(lane.cascade?.maxEscalations))
       ? Math.max(0, Math.floor(Number(lane.cascade.maxEscalations)))
       : 2;
@@ -2753,15 +2753,28 @@ export function createSwitchProxy({
               });
               recordPromCascadeAttempt(lane.id, i, evalRes.triggeredReason || 'accepted', evalRes.accepted);
               const maxSpendCap = Number.isFinite(Number(lane.maxChainSpend)) && Number(lane.maxChainSpend) > 0 ? Number(lane.maxChainSpend) : Infinity;
-              const nextCandidate = i < orderedCandidates.length - 1 ? orderedCandidates[i + 1] : null;
-              const nextCostInfo = nextCandidate ? estimateTargetCost(nextCandidate, lane, inputTokensForCost, outputMarginForCost) : { known: false, estimatedCost: null };
+              let nextIdx = -1;
+              let nextCandidate = null;
+              let nextCostInfo = { known: false, estimatedCost: null };
+              for (let j = i + 1; j < orderedCandidates.length; j += 1) {
+                const cand = orderedCandidates[j];
+                const cCost = estimateTargetCost(cand, lane, inputTokensForCost, outputMarginForCost);
+                const polOk = !config.policy || evaluatePolicy(config.policy, {
+                  provider: cand.provider,
+                  requestCostUsd: cCost.known ? cCost.estimatedCost : undefined,
+                  baselineCostUsd: baselineCost,
+                }).ok;
+                if (!polOk) {
+                  skippedReasons.push(`${cand.model}: skipped (policy)`);
+                  continue;
+                }
+                nextIdx = j;
+                nextCandidate = cand;
+                nextCostInfo = cCost;
+                break;
+              }
               const nextAllowedByCost = !nextCostInfo.known || (cumulativeEstimatedSpend + (Number(nextCostInfo.estimatedCost) || 0)) <= maxSpendCap;
-              const nextAllowedByPolicy = !nextCandidate || !config.policy || evaluatePolicy(config.policy, {
-                provider: nextCandidate.provider,
-                requestCostUsd: nextCostInfo.known ? nextCostInfo.estimatedCost : undefined,
-                baselineCostUsd: baselineCost,
-              }).ok;
-              if (!evalRes.accepted && evalRes.escalated && cascadeEscalations < cascadeMaxEscalations && nextCandidate && nextAllowedByCost && nextAllowedByPolicy) {
+              if (!evalRes.accepted && evalRes.escalated && cascadeEscalations < cascadeMaxEscalations && nextCandidate && nextAllowedByCost) {
                 cascadeEscalations += 1;
                 evalRes.escalatedTo = nextCandidate.model;
                 lastCascadeEvidence = evalRes;
@@ -2773,6 +2786,7 @@ export function createSwitchProxy({
                 recordEvent('error', `[${laneTag}] Cascade rejected ${credTarget.model} (${evalRes.triggeredReason}) → escalating to ${nextCandidate.model}`, { model: credTarget.model, lane: lane.id, requestId, cascade: evalRes });
                 lastErrorStatus = 502;
                 lastErrorBody = JSON.stringify({ error: { message: `Cascade rejected (${evalRes.triggeredReason})` } });
+                i = nextIdx - 1;
                 break;
               }
               lastCascadeEvidence = { ...evalRes, escalated: false, escalatedTo: null };
@@ -5680,7 +5694,7 @@ ${V3_TOP_BAR}
             </svg>
             <h1>SUB/SWITCH</h1>
           </a>
-          <span id="app-version" class="badge">v3.8.1</span>
+          <span id="app-version" class="badge">v3.8.2</span>
           <a id="update-pill" class="badge" href="#" target="_blank" rel="noopener noreferrer" style="display:none;text-decoration:none;border-color:rgba(251,191,36,0.55);color:var(--amber);background:rgba(251,191,36,0.1);"></a>
           <button type="button" class="mini" onclick="toggleAbout()">? About</button>
         </div>
@@ -6111,7 +6125,7 @@ ${V3_MARKUP}
 
     function render(data) {
       lastHealth = data;
-      document.getElementById('app-version').textContent = 'v' + (data.system?.version || '3.8.1');
+      document.getElementById('app-version').textContent = 'v' + (data.system?.version || '3.8.2');
       const updPill = document.getElementById('update-pill');
       if (data.update && data.update.updateAvailable && data.update.latestVersion) {
         updPill.style.display = 'inline-flex';

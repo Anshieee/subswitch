@@ -142,6 +142,7 @@ if (process.argv.includes('--check')) {
   const provCheck = checkCatalogProvenance(candidate.catalogProvenance);
   for (const w of provCheck.warnings) console.warn(`[check] WARN: ${w}`);
   const provMap = new Map((Array.isArray(candidate.providers) ? candidate.providers : []).map((pr) => [pr.id, pr]));
+  let diversityWarningCount = 0;
   for (const lane of (Array.isArray(candidate.lanes) ? candidate.lanes : [])) {
     const resolved = (Array.isArray(lane.models) ? lane.models : []).map((spec) => {
       const s = String(spec || '');
@@ -149,19 +150,22 @@ if (process.argv.includes('--check')) {
       const pid = colon > 0 ? s.slice(0, colon) : 'gemini';
       const model = colon > 0 ? s.slice(colon + 1) : s;
       const prov = provMap.get(pid);
-      return { provider: pid, model, baseUrl: prov?.baseUrl || '', credentials: [{ id: prov?.apiKeyEnv || 'default' }] };
+      return { provider: pid, providerType: prov?.type || '', model, baseUrl: prov?.baseUrl || '', credentials: [{ id: prov?.apiKeyEnv || 'default' }] };
     });
     const div = auditChainDiversity(resolved, { laneId: lane.id });
+    diversityWarningCount += div.warnings.length;
     for (const w of div.warnings) console.warn(`[check] WARN [diversity:${lane.id}] (score=${div.score}): ${w}`);
   }
+  const totalWarningCount = result.warnings.length + provCheck.warnings.length + diversityWarningCount;
+  const warnDetail = `${totalWarningCount} warning(s): ${result.warnings.length} config, ${provCheck.warnings.length} catalog, ${diversityWarningCount} diversity`;
   if (result.ok) {
     const _lanesN = Array.isArray(candidate.lanes) ? candidate.lanes.length : 0;
     const _provsN = Array.isArray(candidate.providers) ? candidate.providers.length : 0;
-    console.log(`[check] Summary: Ready with ${_lanesN} route(s) and ${_provsN} provider(s) (${result.warnings.length} warning(s)).`);
-    console.log(`[check] OK: ${configFilePath} (${result.warnings.length} warning(s))`);
+    console.log(`[check] Summary: Ready with ${_lanesN} route(s) and ${_provsN} provider(s) (${warnDetail}).`);
+    console.log(`[check] OK: ${configFilePath} (${totalWarningCount} warning(s))`);
     process.exit(0);
   }
-  console.error(`[check] FAILED: ${result.errors.length} error(s), ${result.warnings.length} warning(s)`);
+  console.error(`[check] FAILED: ${result.errors.length} error(s), ${warnDetail}`);
   process.exit(1);
 }
 

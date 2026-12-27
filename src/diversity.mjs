@@ -6,9 +6,14 @@
  */
 import { safeCredentialId } from './config.mjs';
 
-function extractHost(baseUrl) {
+function extractHost(baseUrl, providerType = '', provider = '') {
   const raw = String(baseUrl || '').trim();
-  if (!raw) return 'unknown';
+  if (!raw) {
+    const pt = String(providerType || '').toLowerCase();
+    const p = String(provider || '').toLowerCase();
+    if (pt === 'cloudflare' || p === 'cloudflare') return 'api.cloudflare.com';
+    return 'unknown';
+  }
   try {
     return new URL(raw).host.toLowerCase();
   } catch {
@@ -54,7 +59,7 @@ export function auditChainDiversity(targets = [], { laneId = '' } = {}) {
 
   for (const t of list) {
     const label = `${t.provider || 'unknown'}:${t.model || 'unknown'}`;
-    const host = extractHost(t.baseUrl);
+    const host = extractHost(t.baseUrl, t.providerType, t.provider);
     if (!hostMap.has(host)) hostMap.set(host, []);
     hostMap.get(host).push(label);
 
@@ -78,7 +83,7 @@ export function auditChainDiversity(targets = [], { laneId = '' } = {}) {
   let penalties = 0;
 
   for (const [host, members] of hostMap.entries()) {
-    if (members.length > 1) {
+    if (host !== 'unknown' && members.length > 1) {
       sharedDomains.push({ kind: 'host', value: host, targets: members });
       warnings.push(`Shared upstream host "${host}" across ${members.length} target(s): ${members.join(', ')}`);
       penalties += 0.25;
@@ -87,8 +92,11 @@ export function auditChainDiversity(targets = [], { laneId = '' } = {}) {
 
   for (const [credKey, members] of credMap.entries()) {
     const uniqueMembers = Array.from(new Set(members));
+    const pipeIdx = credKey.indexOf('|');
+    const host = pipeIdx >= 0 ? credKey.slice(0, pipeIdx) : 'unknown';
+    const safeId = pipeIdx >= 0 ? credKey.slice(pipeIdx + 1) : credKey;
+    if (host === 'unknown' && safeId === 'default') continue;
     if (uniqueMembers.length > 1) {
-      const safeId = credKey.split('|').slice(1).join('|');
       sharedDomains.push({ kind: 'credentialId', value: safeId, targets: uniqueMembers });
       warnings.push(`Shared credential "${safeId}" across ${uniqueMembers.length} target(s): ${uniqueMembers.join(', ')}`);
       penalties += 0.25;

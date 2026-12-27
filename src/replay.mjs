@@ -1,4 +1,5 @@
 import { resolveRoute } from './router.mjs';
+import { evaluatePolicy } from './policy.mjs';
 
 /**
  * Compute target capabilities merged from global config and channel-level overrides.
@@ -83,12 +84,17 @@ function evaluateDecisionFromInputs(decision) {
  * Accepts lines from `LOG_FORMAT=jsonl`, Monitor Export JSONL, or synthetic fixtures:
  * `{ path?, pathLaneId?, headers?, body?, requestBody?, channel?, expectedChannel?, requestId?, decision? }`
  */
-export function replayJsonlRecords(config, jsonlText, { bypassedModels = new Set() } = {}) {
+export function replayJsonlRecords(config, jsonlText, { bypassedModels = new Set(), policy = null } = {}) {
   const lines = String(jsonlText || '').split(/\r?\n/);
   const results = [];
   let matched = 0;
   let mismatched = 0;
   let skippedInvalid = 0;
+  let policyPassed = 0;
+  let policyWarned = 0;
+  let policyFailed = 0;
+  let estimatedCostDeltaUsd = 0;
+  const violatedCounts = new Map();
 
   for (let i = 0; i < lines.length; i += 1) {
     const raw = lines[i].trim();
@@ -148,7 +154,36 @@ export function replayJsonlRecords(config, jsonlText, { bypassedModels = new Set
     const selectedId = route.selectedChannel ? route.selectedChannel.id : null;
     const channelMatch = expectedChannel ? selectedId === expectedChannel : true;
     const decisionMatch = evaluateDecisionFromInputs(rec.decision);
-    if (channelMatch && decisionMatch) matched += 1;
+    const policyEval = policy
+      ? evaluatePolicy(policy, {
+          decision: rec.decision || {},
+          provider: rec.provider || rec.decision?.selected?.provider || '',
+          requestCostUsd: rec.costBreakdown?.chainTotalCostUsd ?? rec.costBreakdown?.attemptCostUsd ?? rec.decision?.inputs?.requestCostUsd,
+          costBreakdown: rec.costBreakdown,
+          baselineCostUsd: rec.baselineCostUsd,
+          abandonedAttemptCostUsd: rec.abandonedAttemptCostUsd,
+          attemptCostUsdTotal: rec.attemptCostUsdTotal,
+          diversity: rec.decision?.inputs?.diversity || null,
+          region: rec.region || rec.decision?.inputs?.region || '',
+        })
+      : null;
+    const policyMatch = policyEval ? policyEval.ok : true;
+    const policyViolations = policyEval ? policyEval.violations : [];
+    const policyWarnings = policyEval ? policyEval.warnings : [];
+    if (policyEval) {
+      if (!policyEval.ok) {
+        policyFailed += 1;
+        const cUsd = Number(rec.costBreakdown?.chainTotalCostUsd ?? rec.costBreakdown?.attemptCostUsd ?? 0);
+        if (Number.isFinite(cUsd) && cUsd > 0) estimatedCostDeltaUsd -= cUsd;
+        for (const v of policyViolations) violatedCounts.set(v.id, (violatedCounts.get(v.id) || 0) + 1);
+      } else if (policyWarnings.length > 0) {
+        policyWarned += 1;
+        for (const w of policyWarnings) violatedCounts.set(w.id, (violatedCounts.get(w.id) || 0) + 1);
+      } else {
+        policyPassed += 1;
+      }
+    }
+    if (channelMatch && decisionMatch && policyMatch) matched += 1;
     else mismatched += 1;
 
     const firstReady = (route.candidateChain || []).find((c) => !c.bypassed && c.compatible) || null;
@@ -160,6 +195,9 @@ export function replayJsonlRecords(config, jsonlText, { bypassedModels = new Set
       expectedChannel,
       channelMatch,
       decisionMatch,
+      policyMatch,
+      policyViolations,
+      policyWarnings,
       contextFloor: route.selectedChannel ? computeChannelContextFloor(config, route.selectedChannel) : null,
       firstReadyCandidate: firstReady ? firstReady.model : null,
       capabilities: route.capabilities,
@@ -167,11 +205,20 @@ export function replayJsonlRecords(config, jsonlText, { bypassedModels = new Set
     });
   }
 
+  const topViolatedRules = Array.from(violatedCounts.entries())
+    .map(([id, count]) => ({ id, count }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 5);
   return {
     total: results.length,
     matched,
     mismatched,
     skippedInvalid,
+    policyPassed,
+    policyWarned,
+    policyFailed,
+    topViolatedRules,
+    estimatedCostDeltaUsd: Number(estimatedCostDeltaUsd.toFixed(6)),
     results,
   };
 }

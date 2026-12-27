@@ -682,6 +682,8 @@ export function normalizeConfig(raw = {}) {
     modelCapabilities: normalizeModelCapabilities(raw.modelCapabilities),
     ...(raw.catalogProvenance && typeof raw.catalogProvenance === 'object' ? { catalogProvenance: raw.catalogProvenance } : {}),
     ...(raw.statusMonitor && typeof raw.statusMonitor === 'object' ? { statusMonitor: raw.statusMonitor } : {}),
+    ...(raw.policy && typeof raw.policy === 'object' && !Array.isArray(raw.policy) ? { policy: raw.policy } : {}),
+    ...(raw.features && typeof raw.features === 'object' && !Array.isArray(raw.features) ? { features: raw.features } : {}),
   };
 }
 

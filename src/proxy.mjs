@@ -37,6 +37,7 @@ import { createCapacityTracker, orderTargetsByHeadroom, nextUtcResetIso } from '
 import { auditChainDiversity } from './diversity.mjs';
 import { createStatusMonitor } from './status_monitor.mjs';
 import { evaluateCascadeResponse } from './cascade.mjs';
+import { evaluatePolicy } from './policy.mjs';
 import { computeHistogram, computeCacheEconomics as computeRollingCacheEconomics, buildExploreTable, DEFAULT_LATENCY_BUCKETS_MS } from './explore.mjs';
 import {
   anthropicRequestToOpenAI,
@@ -55,7 +56,7 @@ import {
   createChatToResponsesStreamTranslator,
 } from './responses_ir.mjs';
 
-const APP_VERSION = '3.7.0';
+const APP_VERSION = '3.8.0';
 
 const ALLOWED_OPENAI_CHAT_FIELDS = new Set([
   'model',
@@ -768,6 +769,7 @@ export function createSwitchProxy({
   initialEvents = [],
   initialCooldowns = {},
   initialCapacity = null,
+  initialCanaryState = null,
   proxyApiKey = '',
   adminPassword = '',
   port = 8787,
@@ -1000,6 +1002,7 @@ export function createSwitchProxy({
   const promCascadeAcceptance = new Map();
   const promHedgeFired = new Map();
   const promHedgeWon = new Map();
+  const canaryState = (initialCanaryState && typeof initialCanaryState === 'object' && initialCanaryState.targets) ? initialCanaryState : { targets: {} };
   function recordPromCascadeAttempt(route, tier, reason, accepted) {
     const r = route || 'unknown';
     const t = String(tier ?? 0);
@@ -2193,6 +2196,7 @@ export function createSwitchProxy({
       })(),
       providerStatus: statusMonitor.getSnapshot(),
       catalogProvenance: config.catalogProvenance || null,
+      canaryStatus: canaryState.targets || {},
       recentEvents,
     };
   }
@@ -2844,6 +2848,18 @@ export function createSwitchProxy({
               ...(config.statusMonitor?.enabled ? { providerStatus: statusMonitor.getSnapshot() } : {}),
               ...(lastCascadeEvidence ? { cascade: lastCascadeEvidence } : {}),
               ...(hedgeEvidence ? { hedge: hedgeEvidence } : {}),
+              ...(config.policy ? {
+                policy: evaluatePolicy(config.policy, {
+                  provider: credTarget.provider,
+                  requestCostUsd: costBreakdown.chainTotalCostUsd,
+                  costBreakdown,
+                  baselineCostUsd: baselineCost,
+                  abandonedAttemptCostUsd: ls.abandonedAttemptCostUsd,
+                  attemptCostUsdTotal: ls.attemptCostUsdTotal,
+                  diversity: auditChainDiversity(resolveLaneTargets(lane), { laneId: lane.id }),
+                  cascadeConfig: lane.cascade || {},
+                }),
+              } : {}),
               affinity: {
                 state: affinityOutcome,
                 key: sanitizeAffinityKey(sessionAffinityKey),
@@ -2972,6 +2988,33 @@ export function createSwitchProxy({
           if (degradedReason) resHeaders['x-switch-degraded-reason'] = degradedReason;
           if (upstreamRes.headers.get('cache-control')) resHeaders['Cache-Control'] = upstreamRes.headers.get('cache-control');
 
+          if (decision.inputs.policy) {
+            const pol = decision.inputs.policy;
+            if (Array.isArray(pol.warnings) && pol.warnings.length > 0) {
+              resHeaders['x-switch-policy-warning'] = pol.warnings.map((w) => w.id).join(',');
+            }
+            if (!pol.ok) {
+              const violIds = (pol.violations || []).map((v) => v.id).join(',');
+              return {
+                status: 403,
+                headers: {
+                  'Content-Type': 'application/json',
+                  'X-Proxy-Lane': lane.id,
+                  'x-switch-request-id': requestId,
+                  'x-switch-policy-violation': violIds,
+                },
+                body: JSON.stringify({
+                  error: {
+                    message: `Request blocked by policy (${violIds})`,
+                    type: 'policy_violation',
+                    policyHash: pol.policyHash,
+                    violations: pol.violations,
+                  },
+                }),
+                sse: false,
+              };
+            }
+          }
           const isSse = resHeaders['Content-Type'].includes('text/event-stream');
           let sseState = null;
           if (isSse && upstreamRes.body && typeof upstreamRes.body.getReader === 'function') {
@@ -4848,6 +4891,65 @@ export function createSwitchProxy({
       await handleChatCompletions(req, res, decodeURIComponent(laneChatMatch[1]));
       return;
     }
+    if (req.method === 'POST' && (urlPath === '/v1/images/generations' || urlPath === '/v1/images/edits' || urlPath === '/images/generations' || urlPath === '/images/edits')) {
+      if (!checkProxyAuth(req, res)) return;
+      if (config.features?.imagesPassthrough !== true) {
+        res.writeHead(501, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          error: {
+            message: 'Images passthrough is disabled; set features.imagesPassthrough=true to enable',
+            type: 'not_implemented',
+          },
+        }));
+        return;
+      }
+      const rawBody = await readRequestBody(req);
+      let parsedImg = {};
+      try { parsedImg = JSON.parse(rawBody || '{}'); } catch {}
+      const lane = Array.isArray(config.lanes) ? (config.lanes.find((l) => l.isDefault) || config.lanes[0] || null) : null;
+      const targets = lane ? resolveLaneTargets(lane) : [];
+      const readyTarget = targets.find((t) => {
+        const ac = selectCredentialsForTarget(t, now());
+        return ac.usable.length > 0 && t.baseUrl;
+      });
+      if (!readyTarget) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'No ready target available for images passthrough', type: 'service_unavailable' } }));
+        return;
+      }
+      const ac = selectCredentialsForTarget(readyTarget, now());
+      const cred = ac.usable[0];
+      const suffix = urlPath.endsWith('/edits') ? '/images/edits' : '/images/generations';
+      const upUrl = `${String(readyTarget.baseUrl).replace(/\/+$/, '')}${suffix}`;
+      const upHeaders = { 'Content-Type': req.headers['content-type'] || 'application/json' };
+      if (cred.key) upHeaders.Authorization = `Bearer ${cred.key}`;
+      const started = now();
+      try {
+        const upRes = await fetchImpl(upUrl, { method: 'POST', headers: upHeaders, body: rawBody });
+        const upText = await upRes.text();
+        emitJsonlLog({
+          requestId: crypto.randomUUID(),
+          channel: lane?.id || 'images',
+          provider: readyTarget.provider,
+          modelUsed: readyTarget.model,
+          credentialId: safeCredentialId(cred.id),
+          status: upRes.status,
+          ms: now() - started,
+          passthrough: suffix,
+        });
+        res.writeHead(upRes.status, {
+          'Content-Type': upRes.headers.get('content-type') || 'application/json',
+          'x-switch-provider': readyTarget.provider,
+          'x-switch-model-used': readyTarget.model,
+          'x-switch-credential-id': safeCredentialId(cred.id),
+        });
+        res.end(upText);
+      } catch (err) {
+        res.writeHead(502, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: `Images passthrough failed: ${err.message}` } }));
+      }
+      return;
+    }
     if (req.method === 'POST' && (urlPath === '/v1/chat/completions' || urlPath === '/chat/completions')) {
       if (!checkProxyAuth(req, res)) return;
       await handleChatCompletions(req, res, '');
@@ -4968,6 +5070,11 @@ export function createSwitchProxy({
         })),
         hedgeFired: Array.from(promHedgeFired.values()),
         hedgeWon: Array.from(promHedgeWon.values()),
+        canaryPass: Object.values(canaryState.targets || {}).map((t) => ({
+          provider: t.provider || 'unknown',
+          model: t.model || 'unknown',
+          pass: Boolean(t.pass),
+        })),
       });
       res.writeHead(200, { 'Content-Type': PROMETHEUS_CONTENT_TYPE });
       res.end(body);
@@ -5490,7 +5597,7 @@ ${V3_TOP_BAR}
             </svg>
             <h1>SUB/SWITCH</h1>
           </a>
-          <span id="app-version" class="badge">v3.7.0</span>
+          <span id="app-version" class="badge">v3.8.0</span>
           <a id="update-pill" class="badge" href="#" target="_blank" rel="noopener noreferrer" style="display:none;text-decoration:none;border-color:rgba(251,191,36,0.55);color:var(--amber);background:rgba(251,191,36,0.1);"></a>
           <button type="button" class="mini" onclick="toggleAbout()">? About</button>
         </div>
@@ -5921,7 +6028,7 @@ ${V3_MARKUP}
 
     function render(data) {
       lastHealth = data;
-      document.getElementById('app-version').textContent = 'v' + (data.system?.version || '3.7.0');
+      document.getElementById('app-version').textContent = 'v' + (data.system?.version || '3.8.0');
       const updPill = document.getElementById('update-pill');
       if (data.update && data.update.updateAvailable && data.update.latestVersion) {
         updPill.style.display = 'inline-flex';

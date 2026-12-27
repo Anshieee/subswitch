@@ -22,8 +22,10 @@ import { buildTrustBoundaryReport, verifyAuditLogFile } from './security.mjs';
 import { createFaultInjectingFetch, FAULT_MODES } from './faults.mjs';
 import { auditChainDiversity } from './diversity.mjs';
 import { checkCatalogProvenance } from './catalog.mjs';
+import { validatePolicyConfig } from './policy.mjs';
+import { loadCanaryProbes, loadCanaryState, saveCanaryState, runCanarySuite } from './canary.mjs';
 
-const APP_VERSION = '3.5.0';
+const APP_VERSION = '3.8.0';
 
 const envFilePath = path.resolve(process.env.ENV_FILE_PATH || '.env');
 const configFilePath = path.resolve(process.env.CONFIG_FILE_PATH || './data/config.json');
@@ -180,13 +182,48 @@ if (replayFlagIdx !== -1) {
   const absReplay = path.resolve(replayFile);
   if (!fs.existsSync(absReplay)) {
     console.error(`[replay] ERROR: File not found: ${absReplay}`);
-    process.exit(1);
+    process.exit(2);
+  }
+  const policyFlagIdx = process.argv.indexOf('--policy');
+  let policyObj = null;
+  if (policyFlagIdx !== -1) {
+    const policyFile = process.argv[policyFlagIdx + 1];
+    if (!policyFile) {
+      console.error('[replay] ERROR: Missing file path after --policy <policy.json>');
+      process.exit(2);
+    }
+    const absPolicy = path.resolve(policyFile);
+    if (!fs.existsSync(absPolicy)) {
+      console.error(`[replay] ERROR: Policy file not found: ${absPolicy}`);
+      process.exit(2);
+    }
+    try {
+      policyObj = JSON.parse(fs.readFileSync(absPolicy, 'utf8'));
+    } catch (err) {
+      console.error(`[replay] ERROR: Invalid JSON in policy file: ${err.message}`);
+      process.exit(2);
+    }
+    const pv = validatePolicyConfig(policyObj);
+    if (!pv.ok) {
+      console.error(`[replay] ERROR: Invalid policy: ${pv.errors.join('; ')}`);
+      process.exit(2);
+    }
   }
   const rawCfg = readJsonFile(configFilePath, null);
   const candidate = rawCfg ?? loadOrMigrateConfig({ configFilePath, fileEnv, dryRun: true }).config;
   const asJson = process.argv.includes('--json');
-  const jsonlText = fs.readFileSync(absReplay, 'utf8');
-  const summary = replayJsonlRecords(candidate, jsonlText);
+  let jsonlText = '';
+  try {
+    jsonlText = fs.readFileSync(absReplay, 'utf8');
+  } catch (err) {
+    console.error(`[replay] ERROR: Unreadable JSONL file: ${err.message}`);
+    process.exit(2);
+  }
+  const summary = replayJsonlRecords(candidate, jsonlText, { policy: policyObj });
+  if (policyFlagIdx !== -1 && summary.total === 0 && summary.skippedInvalid > 0) {
+    console.error(`[replay] ERROR: Malformed JSONL (${summary.skippedInvalid} invalid line(s), 0 valid)`);
+    process.exit(2);
+  }
   if (asJson) {
     for (const r of summary.results) {
       console.log(JSON.stringify({
@@ -197,20 +234,78 @@ if (replayFlagIdx !== -1) {
         expectedChannel: r.expectedChannel,
         channelMatch: r.channelMatch,
         decisionMatch: r.decisionMatch,
+        ...(policyObj ? { policyMatch: r.policyMatch, policyViolations: r.policyViolations } : {}),
         contextFloor: r.contextFloor,
         firstReadyCandidate: r.firstReadyCandidate,
       }));
     }
   } else {
     for (const r of summary.results) {
-      const tag = (r.channelMatch && r.decisionMatch) ? 'MATCH' : 'DIFF ';
+      const okRow = r.channelMatch && r.decisionMatch && r.policyMatch;
+      const tag = okRow ? 'MATCH' : 'DIFF ';
       const exp = r.expectedChannel ? ` (expected=${r.expectedChannel})` : '';
       const floor = r.contextFloor !== null ? ` floor=${r.contextFloor}` : '';
-      console.log(`[replay] ${tag} line=${r.line} channel=${r.channel || '-'} by=${r.matchedBy}${exp}${floor} first=${r.firstReadyCandidate || '-'} decisionMatch=${r.decisionMatch}`);
+      const pInfo = policyObj ? ` policyMatch=${r.policyMatch}` : '';
+      console.log(`[replay] ${tag} line=${r.line} channel=${r.channel || '-'} by=${r.matchedBy}${exp}${floor} first=${r.firstReadyCandidate || '-'} decisionMatch=${r.decisionMatch}${pInfo}`);
     }
     console.log(`[replay] ${summary.total} request(s): ${summary.matched} matched, ${summary.mismatched} mismatched, ${summary.skippedInvalid} invalid`);
+    if (policyObj) {
+      const top = summary.topViolatedRules.map((x) => `${x.id}(${x.count})`).join(', ') || 'none';
+      console.log(`[replay] Policy gate: pass=${summary.policyPassed} warn=${summary.policyWarned} fail=${summary.policyFailed} topRules=[${top}] estCostDeltaUsd=${summary.estimatedCostDeltaUsd}`);
+    }
   }
-  process.exit(summary.mismatched === 0 ? 0 : 1);
+  process.exit(summary.mismatched === 0 && summary.policyFailed === 0 ? 0 : 1);
+}
+
+const canaryFlagIdx = process.argv.indexOf('--canary');
+if (canaryFlagIdx !== -1) {
+  const onlyTarget = process.argv[canaryFlagIdx + 1] && !process.argv[canaryFlagIdx + 1].startsWith('--')
+    ? process.argv[canaryFlagIdx + 1]
+    : null;
+  const rawCfg = readJsonFile(configFilePath, null);
+  const candidate = rawCfg ?? loadOrMigrateConfig({ configFilePath, fileEnv, dryRun: true }).config;
+  const probesPath = path.resolve(path.dirname(configFilePath), 'canary-probes.json');
+  const statePath = path.resolve(path.dirname(configFilePath), 'canary-state.json');
+  const probes = loadCanaryProbes(probesPath);
+  const state = loadCanaryState(statePath);
+  const provMap = new Map((Array.isArray(candidate.providers) ? candidate.providers : []).map((p) => [p.id, p]));
+  const targets = [];
+  const seen = new Set();
+  for (const lane of (Array.isArray(candidate.lanes) ? candidate.lanes : [])) {
+    for (const spec of (Array.isArray(lane.models) ? lane.models : [])) {
+      const s = String(spec || '');
+      if (onlyTarget && s !== onlyTarget) continue;
+      if (seen.has(s)) continue;
+      seen.add(s);
+      const colon = s.indexOf(':');
+      const pid = colon > 0 ? s.slice(0, colon) : 'gemini';
+      const model = colon > 0 ? s.slice(colon + 1) : s;
+      const prov = provMap.get(pid);
+      if (!prov || !prov.baseUrl) continue;
+      const apiKey = mergedEnv[prov.apiKeyEnv] || '';
+      targets.push({ provider: pid, model, upstreamModel: model, baseUrl: prov.baseUrl, apiKey });
+    }
+  }
+  let anyFail = false;
+  for (const t of targets) {
+    const res = await runCanarySuite({ target: t, probes, previousState: state });
+    state.targets[res.targetKey] = {
+      provider: res.provider,
+      model: res.model,
+      pass: res.pass,
+      drifted: res.drifted,
+      baselineHash: res.baselineHash,
+      signatureHash: res.signatureHash,
+      checkedAt: res.checkedAt,
+    };
+    const tag = res.pass ? 'PASS' : 'FAIL';
+    const driftTag = res.drifted ? ' DRIFT' : '';
+    console.log(`[canary] ${tag}${driftTag} ${res.targetKey} hash=${res.signatureHash}`);
+    if (!res.pass) anyFail = true;
+  }
+  saveCanaryState(statePath, state);
+  console.log(`[canary] Checked ${targets.length} target(s). State saved to ${statePath}`);
+  process.exit(anyFail ? 1 : 0);
 }
 
 const { config, migrated, created } = loadOrMigrateConfig({ configFilePath, fileEnv });

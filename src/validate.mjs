@@ -5,6 +5,8 @@
  * soft warnings (allowed, surfaced in diagnostics and Patch Panel saves).
  */
 
+import { validatePolicyConfig } from './policy.mjs';
+
 function isNonEmptyString(val) {
   return typeof val === 'string' && val.trim().length > 0;
 }
@@ -312,6 +314,13 @@ export function validateConfig(cfg, { env = null } = {}) {
           );
         }
       }
+    }
+  }
+
+  if (cfg.policy !== undefined && cfg.policy !== null) {
+    const pRes = validatePolicyConfig(cfg.policy);
+    if (!pRes.ok) {
+      for (const e of pRes.errors) errors.push(e);
     }
   }
 

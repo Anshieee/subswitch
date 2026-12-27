@@ -99,6 +99,7 @@ export function formatPrometheusMetrics({
   cascadeAcceptance = [],
   hedgeFired = [],
   hedgeWon = [],
+  canaryPass = [],
   ringBufferMax = DEFAULT_RING_BUFFER_MAX,
 } = {}) {
   const lines = [];
@@ -259,6 +260,16 @@ export function formatPrometheusMetrics({
   for (const row of hedgeWon) {
     const labels = formatLabels({ route: row.route || 'unknown' });
     lines.push(`subswitch_hedge_won_total${labels} ${Math.max(0, Number(row.count) || 0)}`);
+  }
+
+  lines.push('# HELP subswitch_canary_pass Latest deterministic canary probe result per provider and model (1 = pass, 0 = fail).');
+  lines.push('# TYPE subswitch_canary_pass gauge');
+  for (const row of canaryPass) {
+    const labels = formatLabels({
+      provider: row.provider || 'unknown',
+      model: row.model || 'unknown',
+    });
+    lines.push(`subswitch_canary_pass${labels} ${row.pass ? 1 : 0}`);
   }
 
   return `${lines.join('\n')}\n`;

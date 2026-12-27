@@ -36,6 +36,10 @@ test('v3.8.1 #1: parseResetHeaderMs parses provider reset duration hints', () =>
   assert.equal(parseResetHeaderMs(new Headers({ 'x-ratelimit-reset-requests': '5m' })), 300_000);
   assert.equal(parseResetHeaderMs(new Headers({ 'x-ratelimit-reset-requests': '1h2m3s' })), 3_723_000);
   assert.equal(parseResetHeaderMs(new Headers({ 'x-ratelimit-reset-tokens': '45' })), 45_000);
+  assert.equal(parseResetHeaderMs(new Headers({
+    'x-ratelimit-reset-requests': '60s',
+    'x-ratelimit-reset-tokens': '3600s',
+  })), 3_600_000);
   assert.equal(parseResetHeaderMs(new Headers({})), null);
 });
 
@@ -342,5 +346,120 @@ test('v3.8.1 #7 & #8: policy rejects cascade escalation target and prevents hedg
     assert.deepEqual(hedgeCalls, ['primary']);
   } finally {
     srvHedge.server.close();
+  }
+});
+
+test('v3.8.1 edge A: daily quota 429 at 00:00:01 UTC with no reset header caps cooldown to <= 30m', async () => {
+  const fixedNow = Date.parse('2026-12-27T00:00:01.000Z');
+  let recordedCooldownUntil = null;
+  const srv = createSwitchProxy({
+    now: () => fixedNow,
+    onCooldownsChange: (cd) => {
+      for (const v of Object.values(cd || {})) {
+        if (Number.isFinite(v)) recordedCooldownUntil = v;
+      }
+    },
+    initialConfig: {
+      alignDailyQuotaToUtcReset: true,
+      lanes: [{ id: 'a1', label: 'A1', isDefault: true, models: ['pA:m1', 'pB:m2'] }],
+      providers: [
+        { id: 'pA', baseUrl: 'https://a.invalid/v1', apiKeyEnv: 'KA', models: ['m1'] },
+        { id: 'pB', baseUrl: 'https://b.invalid/v1', apiKeyEnv: 'KB', models: ['m2'] },
+      ],
+    },
+    initialSecrets: { KA: 'ka', KB: 'kb' },
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.model === 'm1') {
+        return jsonResp({ error: { message: 'daily quota exceeded for today' } }, 429);
+      }
+      return jsonResp({ id: 'ok', choices: [{ index: 0, message: { content: 'fallback ok' }, finish_reason: 'stop' }] });
+    },
+  });
+  const base = await listen(srv.server);
+  try {
+    const res = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'a1', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(res.status, 200);
+    assert.ok(recordedCooldownUntil !== null, 'expected cooldown to be recorded');
+    const cdMs = recordedCooldownUntil - fixedNow;
+    assert.ok(cdMs <= 30 * 60_000, `expected cooldown <= 30m, got ${cdMs}ms`);
+    assert.ok(cdMs >= 15 * 60_000, `expected cooldown >= 15m floor, got ${cdMs}ms`);
+  } finally {
+    srv.server.close();
+  }
+});
+
+test('v3.8.1 edge C: failover response sets x-switch-handoff-note header (single-line, <=200 chars, CORS-exposed)', async () => {
+  const srv = createSwitchProxy({
+    initialConfig: {
+      lanes: [{ id: 'c-edge', label: 'CEdge', isDefault: true, models: ['pA:m1', 'pB:m2'] }],
+      providers: [
+        { id: 'pA', baseUrl: 'https://a.invalid/v1', apiKeyEnv: 'KA', models: ['m1'] },
+        { id: 'pB', baseUrl: 'https://b.invalid/v1', apiKeyEnv: 'KB', models: ['m2'] },
+      ],
+    },
+    initialSecrets: { KA: 'ka', KB: 'kb' },
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.model === 'm1') {
+        return jsonResp({ error: { message: 'upstream error\nline2 ' + 'x'.repeat(250) } }, 503);
+      }
+      return jsonResp({ id: 'ok', choices: [{ index: 0, message: { content: 'rescued' }, finish_reason: 'stop' }] });
+    },
+  });
+  const base = await listen(srv.server);
+  try {
+    const res = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'c-edge', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(res.status, 200);
+    const note = res.headers.get('x-switch-handoff-note');
+    assert.ok(note && note.includes('m2'), `expected x-switch-handoff-note mentioning m2, got ${note}`);
+    assert.ok(!/[\r\n]/.test(note), 'x-switch-handoff-note must be single-line');
+    assert.ok(note.length <= 200, `expected <= 200 chars, got ${note.length}`);
+    const expose = res.headers.get('access-control-expose-headers') || '';
+    assert.ok(expose.includes('x-switch-handoff-note'));
+  } finally {
+    srv.server.close();
+  }
+});
+
+test('v3.8.1 edge D: decision.inputs > 16KB trims candidates and cooldowns to 10 with truncated:true', async () => {
+  const models = Array.from({ length: 50 }, (_, idx) => `pA:very-long-model-name-${idx}-${'a'.repeat(180)}`);
+  const initialCooldowns = {};
+  for (let i = 0; i < 49; i += 1) {
+    initialCooldowns[`https://a.invalid/v1|very-long-model-name-${i}-${'a'.repeat(180)}`] = Date.now() + 60_000;
+  }
+  const srv = createSwitchProxy({
+    initialCooldowns,
+    initialConfig: {
+      lanes: [{ id: 'd-edge', label: 'DEdge', isDefault: true, models }],
+      providers: [{ id: 'pA', baseUrl: 'https://a.invalid/v1', apiKeyEnv: 'KA', models: models.map((m) => m.slice(3)) }],
+    },
+    initialSecrets: { KA: 'ka' },
+    fetchImpl: async () => jsonResp({ id: 'ok', choices: [{ index: 0, message: { content: 'ok' }, finish_reason: 'stop' }] }),
+  });
+  const base = await listen(srv.server);
+  try {
+    const res = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'd-edge', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(res.status, 200);
+    const health = await (await fetch(`${base}/api/health`)).json();
+    const ev = (health.recentEvents || []).find((e) => e.type === 'success');
+    assert.ok(ev && ev.decision && ev.decision.inputs);
+    assert.equal(ev.decision.inputs.truncated, true);
+    assert.ok(ev.decision.inputs.candidates.length <= 10);
+    assert.ok(ev.decision.inputs.cooldowns.length <= 10);
+  } finally {
+    srv.server.close();
   }
 });

@@ -610,25 +610,31 @@ export function applyCooldownJitter(ms, { jitterPct = 0.25, rand = Math.random, 
  */
 export function parseResetHeaderMs(headers) {
   if (!headers || typeof headers.get !== 'function') return null;
-  const raw = String(headers.get('x-ratelimit-reset-requests') || headers.get('x-ratelimit-reset-tokens') || '').trim().toLowerCase();
-  if (!raw) return null;
-  const plainSec = Number(raw);
-  if (Number.isFinite(plainSec) && plainSec > 0) return Math.ceil(plainSec * 1000);
-  let totalMs = 0;
-  let matched = false;
-  const re = /(\d+(?:\.\d+)?)\s*(ms|d|h|m|s)/g;
-  let m;
-  while ((m = re.exec(raw)) !== null) {
-    matched = true;
-    const n = Number(m[1]);
-    const u = m[2];
-    if (u === 'ms') totalMs += n;
-    else if (u === 's') totalMs += n * 1000;
-    else if (u === 'm') totalMs += n * 60_000;
-    else if (u === 'h') totalMs += n * 3_600_000;
-    else if (u === 'd') totalMs += n * 86_400_000;
-  }
-  return matched && totalMs > 0 ? Math.ceil(totalMs) : null;
+  const parseOne = (raw) => {
+    if (!raw) return null;
+    const s = String(raw).trim().toLowerCase();
+    const plainSec = Number(s);
+    if (Number.isFinite(plainSec) && plainSec > 0) return Math.ceil(plainSec * 1000);
+    let totalMs = 0;
+    let matched = false;
+    const re = /(\d+(?:\.\d+)?)\s*(ms|d|h|m|s)/g;
+    let m;
+    while ((m = re.exec(s)) !== null) {
+      matched = true;
+      const n = Number(m[1]);
+      const u = m[2];
+      if (u === 'ms') totalMs += n;
+      else if (u === 's') totalMs += n * 1000;
+      else if (u === 'm') totalMs += n * 60_000;
+      else if (u === 'h') totalMs += n * 3_600_000;
+      else if (u === 'd') totalMs += n * 86_400_000;
+    }
+    return matched && totalMs > 0 ? Math.ceil(totalMs) : null;
+  };
+  const reqMs = parseOne(headers.get('x-ratelimit-reset-requests'));
+  const tokMs = parseOne(headers.get('x-ratelimit-reset-tokens'));
+  if (reqMs === null && tokMs === null) return null;
+  return Math.max(reqMs ?? 0, tokMs ?? 0);
 }
 
 export function parseRetryAfterMs(
@@ -3173,10 +3179,13 @@ export function createSwitchProxy({
           const utcResetMs = rawUtcResetMs > 20 * 3_600_000
             ? Math.min(rawUtcResetMs, dailyFloorMs * 2)
             : rawUtcResetMs;
+          const hasRetryAfterHeader = Boolean(upstreamRes.headers.get('retry-after'));
           const retryMs = (isQuota && cls.quotaWindow === 'daily')
             ? (resetHintMs !== null
                 ? Math.min(maxQuotaCd, Math.max(120_000, resetHintMs))
-                : Math.max(rawRetryMs, dailyFloorMs, utcResetMs))
+                : (!hasRetryAfterHeader && rawUtcResetMs > 20 * 3_600_000
+                    ? Math.max(dailyFloorMs, utcResetMs)
+                    : Math.max(rawRetryMs, dailyFloorMs, utcResetMs)))
             : rawRetryMs;
           const hitAt = now();
           cooldownUntil.set(credKey, hitAt + retryMs);

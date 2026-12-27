@@ -33,6 +33,10 @@ import { validateJsonAgainstSchema } from './schema.mjs';
 import { V3_STYLES, V3_TOP_BAR, V3_MARKUP, V3_SCRIPT, toCsv } from './ui_v3.mjs';
 import { createOtlpExporter } from './otlp.mjs';
 import { formatPrometheusMetrics, PROMETHEUS_CONTENT_TYPE, DEFAULT_RING_BUFFER_MAX } from './metrics.mjs';
+import { createCapacityTracker, orderTargetsByHeadroom, nextUtcResetIso } from './capacity.mjs';
+import { auditChainDiversity } from './diversity.mjs';
+import { createStatusMonitor } from './status_monitor.mjs';
+import { evaluateCascadeResponse } from './cascade.mjs';
 import { computeHistogram, computeCacheEconomics as computeRollingCacheEconomics, buildExploreTable, DEFAULT_LATENCY_BUCKETS_MS } from './explore.mjs';
 import {
   anthropicRequestToOpenAI,
@@ -51,7 +55,7 @@ import {
   createChatToResponsesStreamTranslator,
 } from './responses_ir.mjs';
 
-const APP_VERSION = '3.5.0';
+const APP_VERSION = '3.7.0';
 
 const ALLOWED_OPENAI_CHAT_FIELDS = new Set([
   'model',
@@ -763,6 +767,7 @@ export function createSwitchProxy({
   initialSecrets = {},
   initialEvents = [],
   initialCooldowns = {},
+  initialCapacity = null,
   proxyApiKey = '',
   adminPassword = '',
   port = 8787,
@@ -771,6 +776,7 @@ export function createSwitchProxy({
   onSaveSecrets = null,
   onEventsChange = null,
   onCooldownsChange = null,
+  onCapacityChange = null,
   fetchImpl = fetch,
   now = () => Date.now(),
   idempotencyFilePath = '',
@@ -968,6 +974,57 @@ export function createSwitchProxy({
   const recentEvents = Array.isArray(initialEvents) ? initialEvents.slice(0, config.maxEvents) : [];
 
   const initNow = now();
+  const capacityTracker = createCapacityTracker({ clock: now });
+  if (initialCapacity && typeof initialCapacity === 'object') {
+    capacityTracker.loadJSON(initialCapacity, now());
+  }
+  function capacityKey(provider, model, credId) {
+    return `${provider || 'unknown'}|${model || 'unknown'}|${safeCredentialId(credId || 'default')}`;
+  }
+  function recordCapacityUsage(provider, model, credId, { requests = 1, tokens = 0 } = {}) {
+    const key = capacityKey(provider, model, credId);
+    capacityTracker.recordUsage({ key, requests, tokens, nowMs: now() });
+    if (typeof onCapacityChange === 'function') {
+      try { onCapacityChange(capacityTracker.toJSON(now())); } catch {}
+    }
+  }
+  const statusMonitor = createStatusMonitor({
+    enabled: Boolean(config.statusMonitor?.enabled),
+    endpoints: config.statusMonitor?.endpoints || {},
+    intervalMs: config.statusMonitor?.intervalMs || 300_000,
+    fetchImpl,
+    clock: now,
+  });
+  if (config.statusMonitor?.enabled) statusMonitor.start();
+  const promCascadeAttempts = new Map();
+  const promCascadeAcceptance = new Map();
+  const promHedgeFired = new Map();
+  const promHedgeWon = new Map();
+  function recordPromCascadeAttempt(route, tier, reason, accepted) {
+    const r = route || 'unknown';
+    const t = String(tier ?? 0);
+    const re = reason || (accepted ? 'accepted' : 'rejected');
+    const aKey = JSON.stringify([r, t, re]);
+    const aCur = promCascadeAttempts.get(aKey) || { route: r, tier: t, reason: re, count: 0 };
+    aCur.count += 1;
+    promCascadeAttempts.set(aKey, aCur);
+    const accKey = JSON.stringify([r, t]);
+    const accCur = promCascadeAcceptance.get(accKey) || { route: r, tier: t, total: 0, accepted: 0 };
+    accCur.total += 1;
+    if (accepted) accCur.accepted += 1;
+    promCascadeAcceptance.set(accKey, accCur);
+  }
+  function recordPromHedge(route, won) {
+    const r = route || 'unknown';
+    const fCur = promHedgeFired.get(r) || { route: r, count: 0 };
+    fCur.count += 1;
+    promHedgeFired.set(r, fCur);
+    if (won) {
+      const wCur = promHedgeWon.get(r) || { route: r, count: 0 };
+      wCur.count += 1;
+      promHedgeWon.set(r, wCur);
+    }
+  }
   if (initialCooldowns && typeof initialCooldowns === 'object' && !Array.isArray(initialCooldowns)) {
     for (const [key, until] of Object.entries(initialCooldowns)) {
       if (typeof key === 'string' && Number.isFinite(until) && until > initNow) {
@@ -1548,13 +1605,24 @@ export function createSwitchProxy({
         if (!m || typeof m !== 'object') return m;
         let updated = m.role === 'developer' ? { ...m, role: 'system' } : m;
         if (isCloudflare && Array.isArray(updated.content)) {
-          const allText = updated.content.every(
-            (p) => typeof p === 'string' || (p && typeof p === 'object' && p.type === 'text' && typeof p.text === 'string')
+          const hasImage = updated.content.some(
+            (p) => p && typeof p === 'object' && (p.type === 'image_url' || p.type === 'input_image' || Boolean(p.image_url))
           );
-          if (allText) {
+          if (!hasImage) {
             updated = {
               ...updated,
-              content: updated.content.map((p) => (typeof p === 'string' ? p : p.text)).join('\n'),
+              content: updated.content
+                .map((p) => {
+                  if (typeof p === 'string') return p;
+                  if (p && typeof p === 'object') {
+                    if (typeof p.text === 'string') return p.text;
+                    if (typeof p.content === 'string') return p.content;
+                    try { return JSON.stringify(p); } catch { return ''; }
+                  }
+                  return '';
+                })
+                .filter(Boolean)
+                .join('\n'),
             };
           }
         }
@@ -1606,6 +1674,8 @@ export function createSwitchProxy({
     if (lane.strategy === 'priority') return 'priority';
     if (lane.strategy === 'round_robin') return 'round_robin';
     if (lane.strategy === 'cheapest_healthy') return 'cheapest_healthy';
+    if (lane.strategy === 'quota_headroom') return 'quota_headroom';
+    if (lane.strategy === 'cascade') return 'cascade';
     if (lane.strategy === 'fastest_healthy') {
       const activeTargets = resolveLaneTargets(lane).filter((t) => !bypassedModels.has(t.model));
       const allWarm = activeTargets.length > 0 && activeTargets.every(
@@ -1769,6 +1839,21 @@ export function createSwitchProxy({
       });
       scored.sort((a, b) => (a.score - b.score) || (a.idx - b.idx));
       ordered = scored.map((s) => s.t);
+    } else if (eff === 'quota_headroom' && available.length > 0) {
+      const provById = new Map((Array.isArray(config.providers) ? config.providers : []).map((pr) => [pr.id, pr]));
+      ordered = orderTargetsByHeadroom(available, (t) => {
+        const prov = provById.get(t.provider);
+        const limits = prov?.quotaLimits || {};
+        const creds = Array.isArray(t.credentials) && t.credentials.length > 0 ? t.credentials : [{ id: 'default' }];
+        let best = null;
+        for (const c of creds) {
+          if ((cooldownUntil.get(credentialCooldownKey(t, c.id)) || 0) > currentTime) continue;
+          const snap = capacityTracker.getSnapshot(capacityKey(t.provider, t.model, c.id), { limits, nowMs: currentTime });
+          if (snap.headroom === null) continue;
+          if (best === null || snap.headroom > best) best = snap.headroom;
+        }
+        return best;
+      });
     }
 
     if (lane.onExhausted === 'return_503') {
@@ -2078,6 +2163,36 @@ export function createSwitchProxy({
           cloMedianMs,
         };
       })(),
+      capacity: (() => {
+        const seen = new Map();
+        const provById = new Map((Array.isArray(config.providers) ? config.providers : []).map((pr) => [pr.id, pr]));
+        for (const lane of (Array.isArray(config.lanes) ? config.lanes : [])) {
+          for (const t of resolveLaneTargets(lane)) {
+            const prov = provById.get(t.provider);
+            const creds = Array.isArray(t.credentials) && t.credentials.length > 0 ? t.credentials : [{ id: 'default' }];
+            for (const c of creds) {
+              const key = capacityKey(t.provider, t.model, c.id);
+              if (seen.has(key)) continue;
+              const cdKey = credentialCooldownKey(t, c.id);
+              seen.set(key, {
+                key,
+                cooling: (cooldownUntil.get(cdKey) || 0) > currentTime || bypassedModels.has(t.model),
+                limits: prov?.quotaLimits || {},
+              });
+            }
+          }
+        }
+        return capacityTracker.getSummary({ targets: Array.from(seen.values()), nowMs: currentTime });
+      })(),
+      diversity: (() => {
+        const out = {};
+        for (const lane of (Array.isArray(config.lanes) ? config.lanes : [])) {
+          out[lane.id] = auditChainDiversity(resolveLaneTargets(lane), { laneId: lane.id });
+        }
+        return out;
+      })(),
+      providerStatus: statusMonitor.getSnapshot(),
+      catalogProvenance: config.catalogProvenance || null,
       recentEvents,
     };
   }
@@ -2219,6 +2334,16 @@ export function createSwitchProxy({
     let lastErrorBody = JSON.stringify({ error: { message: `All upstream targets failed for lane "${lane.id}"` } });
     let lastContentType = 'application/json';
     const requestPreview = buildRequestPreview(payload);
+    const isCascadeLane = lane.strategy === 'cascade';
+    const cascadeMaxEscalations = isCascadeLane && Number.isFinite(Number(lane.cascade?.maxEscalations))
+      ? Math.max(0, Math.floor(Number(lane.cascade.maxEscalations)))
+      : 2;
+    let cascadeEscalations = 0;
+    let lastCascadeEvidence = null;
+    let hedgeEvidence = null;
+    const hedgeAfterMs = Number.isFinite(Number(lane.hedgeAfterMs)) && Number(lane.hedgeAfterMs) > 0
+      ? Number(lane.hedgeAfterMs)
+      : 0;
 
     for (let i = 0; i < orderedCandidates.length; i += 1) {
       if (attemptedCount >= maxAttemptsCap) {
@@ -2312,9 +2437,10 @@ export function createSwitchProxy({
           lastDegradedReason = lastDegradedReason || 'max_attempts_reached';
           break;
         }
-        const cred = activeCreds.usable[cIdx];
-        const credTarget = { ...target, apiKey: cred.key, credentialId: cred.id };
-        const credKey = credentialCooldownKey(credTarget, cred.id);
+        let cred = activeCreds.usable[cIdx];
+        let credTarget = { ...target, apiKey: cred.key, credentialId: cred.id };
+        let credKey = credentialCooldownKey(credTarget, cred.id);
+        let hedgeWinnerCost = null;
         if (stateInfo.stateful && originPin && continuityPolicy === 'preserve') {
           const sameProv = credTarget.provider === originPin.provider;
           const sameCred = credKey === originPin.credentialKey;
@@ -2369,7 +2495,106 @@ export function createSwitchProxy({
             : useOpenAINativeResponses
               ? `${String(credTarget.baseUrl || '').replace(/\/+$/, '')}/responses`
               : `${credTarget.baseUrl}/chat/completions`;
-          upstreamRes = await fetchImpl(upstreamUrl, { method: 'POST', headers, body: outgoingBody, signal: controller.signal });
+          const canHedge = hedgeAfterMs > 0
+            && !payload.stream
+            && !stateInfo.stateful
+            && !meta.idempotencyKey
+            && i === 0
+            && cIdx === 0
+            && orderedCandidates.length > 1;
+          if (!canHedge) {
+            upstreamRes = await fetchImpl(upstreamUrl, { method: 'POST', headers, body: outgoingBody, signal: controller.signal });
+          } else {
+            const hedgeCandidate = orderedCandidates[1];
+            const hedgeCreds = selectCredentialsForTarget(hedgeCandidate, now());
+            const hedgeCred = hedgeCreds.usable[0] || null;
+            const hedgeCostInfo = hedgeCred ? estimateTargetCost(hedgeCandidate, lane, inputTokensForCost, outputMarginForCost) : { known: false, estimatedCost: null };
+            const maxSpendCap = Number.isFinite(Number(lane.maxChainSpend)) && Number(lane.maxChainSpend) > 0 ? Number(lane.maxChainSpend) : Infinity;
+            const hedgeAllowedByCost = Boolean(hedgeCred) && (
+              !hedgeCostInfo.known || (cumulativeEstimatedSpend + (Number(hedgeCostInfo.estimatedCost) || 0)) <= maxSpendCap
+            );
+            if (!hedgeAllowedByCost) {
+              upstreamRes = await fetchImpl(upstreamUrl, { method: 'POST', headers, body: outgoingBody, signal: controller.signal });
+            } else {
+              const hedgeTarget = { ...hedgeCandidate, apiKey: hedgeCred.key, credentialId: hedgeCred.id };
+              const hedgeController = new AbortController();
+              const hedgeHeaders = { 'Content-Type': 'application/json' };
+              if (hedgeTarget.apiKey) hedgeHeaders.Authorization = `Bearer ${hedgeTarget.apiKey}`;
+              else if (authHeaderFallback) hedgeHeaders.Authorization = authHeaderFallback;
+              const hedgeUrl = `${hedgeTarget.baseUrl}/chat/completions`;
+              const hedgeBody = JSON.stringify(sanitizePayloadForTarget(payload, hedgeTarget, lane));
+              let hedgeTimer = null;
+              let hedgeFired = false;
+              const primaryPromise = fetchImpl(upstreamUrl, { method: 'POST', headers, body: outgoingBody, signal: controller.signal })
+                .then((res) => ({ kind: 'primary', res }));
+              const raced = await new Promise((resolve, reject) => {
+                let settled = false;
+                let primaryErr = null;
+                let hedgeErr = null;
+                let hedgeDone = true;
+                primaryPromise.then(
+                  (val) => {
+                    if (hedgeTimer) clearTimeout(hedgeTimer);
+                    if (!settled) {
+                      settled = true;
+                      if (hedgeFired) {
+                        try { hedgeController.abort(); } catch {}
+                        const hc = hedgeCostInfo.known ? Number(hedgeCostInfo.estimatedCost) || 0 : 0;
+                        chainAttemptCosts.push({ provider: hedgeTarget.provider, model: hedgeTarget.model, usd: hc });
+                        recordPromHedge(lane.id, false);
+                        hedgeEvidence = { fired: true, hedgeAfterMs, winner: 'primary', primaryModel: credTarget.model, hedgeModel: hedgeTarget.model };
+                      }
+                      resolve(val);
+                    }
+                  },
+                  (err) => {
+                    primaryErr = err;
+                    if (hedgeTimer && !hedgeFired) {
+                      clearTimeout(hedgeTimer);
+                      if (!settled) { settled = true; reject(err); }
+                    } else if (hedgeDone && !settled) {
+                      settled = true;
+                      reject(primaryErr || hedgeErr);
+                    }
+                  }
+                );
+                hedgeTimer = setTimeout(() => {
+                  if (settled) return;
+                  hedgeFired = true;
+                  hedgeDone = false;
+                  if (hedgeCostInfo.known) cumulativeEstimatedSpend += hedgeCostInfo.estimatedCost;
+                  fetchImpl(hedgeUrl, { method: 'POST', headers: hedgeHeaders, body: hedgeBody, signal: hedgeController.signal })
+                    .then((res) => {
+                      hedgeDone = true;
+                      if (!settled) {
+                        settled = true;
+                        try { controller.abort(); } catch {}
+                        const pc = targetCost && targetCost.known ? Number(targetCost.estimatedCost) || 0 : 0;
+                        chainAttemptCosts.push({ provider: credTarget.provider, model: credTarget.model, usd: pc });
+                        recordPromHedge(lane.id, true);
+                        hedgeEvidence = { fired: true, hedgeAfterMs, winner: 'hedge', primaryModel: credTarget.model, hedgeModel: hedgeTarget.model };
+                        resolve({ kind: 'hedge', res });
+                      }
+                    })
+                    .catch((err) => {
+                      hedgeDone = true;
+                      hedgeErr = err;
+                      if (primaryErr && !settled) {
+                        settled = true;
+                        reject(primaryErr);
+                      }
+                    });
+                }, hedgeAfterMs);
+              });
+              upstreamRes = raced.res;
+              if (raced.kind === 'hedge') {
+                credTarget = hedgeTarget;
+                cred = hedgeCred;
+                credKey = credentialCooldownKey(hedgeTarget, hedgeCred.id);
+                hedgeWinnerCost = hedgeCostInfo;
+              }
+            }
+          }
         } catch (err) {
           clearTimeout(timer);
           if (isHalfOpenProbe) probeInFlight.delete(credKey);
@@ -2411,6 +2636,104 @@ export function createSwitchProxy({
         if (isHalfOpenProbe) probeInFlight.delete(credKey);
 
         if (upstreamRes.ok) {
+          const activeTargetCost = hedgeWinnerCost || targetCost;
+          if (isCascadeLane) {
+            const respCt = String(upstreamRes.headers.get('content-type') || '');
+            if (!respCt.includes('text/event-stream')) {
+              const rawText = await upstreamRes.text();
+              let parsedResp = null;
+              try { parsedResp = JSON.parse(rawText); } catch {}
+              const normResp = (() => {
+                if (!parsedResp || typeof parsedResp !== 'object') {
+                  return { text: rawText, toolCalls: [], finishReason: '', stopReason: '', status: '', incompleteReason: '', output: [] };
+                }
+                if (Array.isArray(parsedResp.choices) && parsedResp.choices[0]) {
+                  const ch = parsedResp.choices[0];
+                  const msg = ch.message || {};
+                  const txt = typeof msg.content === 'string'
+                    ? msg.content
+                    : (Array.isArray(msg.content) ? msg.content.map((p) => (typeof p === 'string' ? p : p?.text || '')).join('') : '');
+                  return {
+                    text: txt,
+                    toolCalls: Array.isArray(msg.tool_calls) ? msg.tool_calls : [],
+                    finishReason: ch.finish_reason || '',
+                    stopReason: '',
+                    status: '',
+                    incompleteReason: '',
+                    output: [],
+                  };
+                }
+                if (Array.isArray(parsedResp.content)) {
+                  const textParts = parsedResp.content.filter((b) => b && b.type === 'text').map((b) => b.text || '').join('');
+                  const toolCalls = parsedResp.content.filter((b) => b && b.type === 'tool_use').map((b) => ({ name: b.name, arguments: b.input }));
+                  return {
+                    text: textParts,
+                    toolCalls,
+                    finishReason: '',
+                    stopReason: parsedResp.stop_reason || '',
+                    status: '',
+                    incompleteReason: '',
+                    output: [],
+                  };
+                }
+                if (Array.isArray(parsedResp.output)) {
+                  const textParts = [];
+                  for (const item of parsedResp.output) {
+                    if (item?.type === 'message' && Array.isArray(item.content)) {
+                      for (const c of item.content) {
+                        if (c?.type === 'output_text' || typeof c?.text === 'string') textParts.push(c.text || '');
+                      }
+                    }
+                  }
+                  return {
+                    text: textParts.join(''),
+                    toolCalls: parsedResp.output.filter((o) => o && o.type === 'function_call'),
+                    finishReason: '',
+                    stopReason: '',
+                    status: parsedResp.status || '',
+                    incompleteReason: parsedResp.incomplete_details?.reason || '',
+                    output: parsedResp.output,
+                  };
+                }
+                return { text: '', toolCalls: [], finishReason: '', stopReason: '', status: '', incompleteReason: '', output: [] };
+              })();
+              const evalRes = evaluateCascadeResponse(normResp, {
+                cascadeConfig: lane.cascade || {},
+                responseSchema: lane.responseSchema || payload?.response_format?.json_schema?.schema || null,
+                responseFormat: payload?.response_format || null,
+                toolPolicy: lane.toolPolicy || [],
+                tier: i,
+                committed: false,
+              });
+              recordPromCascadeAttempt(lane.id, i, evalRes.triggeredReason || 'accepted', evalRes.accepted);
+              const maxSpendCap = Number.isFinite(Number(lane.maxChainSpend)) && Number(lane.maxChainSpend) > 0 ? Number(lane.maxChainSpend) : Infinity;
+              const nextCandidate = i < orderedCandidates.length - 1 ? orderedCandidates[i + 1] : null;
+              const nextCostInfo = nextCandidate ? estimateTargetCost(nextCandidate, lane, inputTokensForCost, outputMarginForCost) : { known: false, estimatedCost: null };
+              const nextAllowedByCost = !nextCostInfo.known || (cumulativeEstimatedSpend + (Number(nextCostInfo.estimatedCost) || 0)) <= maxSpendCap;
+              if (!evalRes.accepted && evalRes.escalated && cascadeEscalations < cascadeMaxEscalations && nextCandidate && nextAllowedByCost) {
+                cascadeEscalations += 1;
+                evalRes.escalatedTo = nextCandidate.model;
+                lastCascadeEvidence = evalRes;
+                const rejCost = activeTargetCost && activeTargetCost.known ? Number(activeTargetCost.estimatedCost) || 0 : 0;
+                chainAttemptCosts.push({ provider: credTarget.provider, model: credTarget.model, usd: rejCost });
+                const rejMs = now() - attemptStarted;
+                attempts.push({ provider: credTarget.provider, model: credTarget.model, credentialId: cred.id, status: upstreamRes.status, errorClass: `CASCADE_${String(evalRes.triggeredReason || 'REJECTED').toUpperCase()}`, latencyMs: rejMs, cooldownTriggered: false, estimatedCost: rejCost });
+                skippedReasons.push(`${credTarget.model}: cascade ${evalRes.triggeredReason}`);
+                recordEvent('error', `[${laneTag}] Cascade rejected ${credTarget.model} (${evalRes.triggeredReason}) → escalating to ${nextCandidate.model}`, { model: credTarget.model, lane: lane.id, requestId, cascade: evalRes });
+                lastErrorStatus = 502;
+                lastErrorBody = JSON.stringify({ error: { message: `Cascade rejected (${evalRes.triggeredReason})` } });
+                break;
+              }
+              lastCascadeEvidence = { ...evalRes, escalated: false, escalatedTo: null };
+              upstreamRes = {
+                ok: true,
+                status: upstreamRes.status,
+                headers: upstreamRes.headers,
+                text: async () => rawText,
+                json: async () => JSON.parse(rawText),
+              };
+            }
+          }
           if (cooldownUntil.delete(credKey) || cooldownUntil.delete(cooldownKey(credTarget))) {
             persistCooldowns();
           }
@@ -2418,10 +2741,10 @@ export function createSwitchProxy({
           attempts.push({ provider: credTarget.provider, model: credTarget.model, credentialId: cred.id, status: upstreamRes.status, errorClass: null, latencyMs: ms, cooldownTriggered: false });
           recordModelHit(lane.id, credTarget.model, ms);
           recordPromRequest(lane.id, credTarget.provider, credTarget.model, upstreamRes.status, 'none');
-          if (targetCost && targetCost.known && targetCost.estimatedCost > 0) {
-            recordPromCost(lane.id, credTarget.provider, targetCost.estimatedCost);
+          if (activeTargetCost && activeTargetCost.known && activeTargetCost.estimatedCost > 0) {
+            recordPromCost(lane.id, credTarget.provider, activeTargetCost.estimatedCost);
           }
-          const winCost = targetCost && targetCost.known ? Number(targetCost.estimatedCost) || 0 : 0;
+          const winCost = activeTargetCost && activeTargetCost.known ? Number(activeTargetCost.estimatedCost) || 0 : 0;
           const abandonedCost = chainAttemptCosts.reduce((acc, c) => acc + (Number(c.usd) || 0), 0);
           const chainTotalCost = winCost + abandonedCost;
           ls.successfulRequests += 1;
@@ -2517,6 +2840,10 @@ export function createSwitchProxy({
                 requestEstimate: (reqCaps?.estimatedTokens || 0) + outputMarginForCost,
                 skippedTargets: [],
               },
+              catalogSha256: config.catalogProvenance?.sha256 || null,
+              ...(config.statusMonitor?.enabled ? { providerStatus: statusMonitor.getSnapshot() } : {}),
+              ...(lastCascadeEvidence ? { cascade: lastCascadeEvidence } : {}),
+              ...(hedgeEvidence ? { hedge: hedgeEvidence } : {}),
               affinity: {
                 state: affinityOutcome,
                 key: sanitizeAffinityKey(sessionAffinityKey),
@@ -2599,10 +2926,14 @@ export function createSwitchProxy({
             if (cloSamplesSec.length > DEFAULT_RING_BUFFER_MAX) cloSamplesSec.shift();
             digestState.failovers += 1;
             lastSwapAt = new Date(now()).toISOString();
-            ev = recordEvent('failover', `[${laneTag}] failover to ${credTarget.model} (${ms}ms, ${transport}) [after ${skippedReasons.join(', ')}]`, { model: credTarget.model, credentialId: safeCredentialId(cred.id), ms, lane: lane.id, taskHint, ...(clientLabel ? { client: clientLabel } : {}), requestId, matchedBy, degraded: isDegraded, degradedReason, attempts, decision, costBreakdown, cpr_score: null, cpr_outcome: null, cpr_threshold: cprThreshold, cloMs });
+            const handoffNote = skippedReasons.length > 0
+              ? `Handed off to ${credTarget.model} after ${skippedReasons[0]}`
+              : `Handed off to ${credTarget.model}`;
+            ev = recordEvent('failover', `[${laneTag}] failover to ${credTarget.model} (${ms}ms, ${transport}) [after ${skippedReasons.join(', ')}]`, { model: credTarget.model, credentialId: safeCredentialId(cred.id), ms, lane: lane.id, taskHint, ...(clientLabel ? { client: clientLabel } : {}), requestId, matchedBy, degraded: isDegraded, degradedReason, attempts, decision, costBreakdown, cpr_score: null, cpr_outcome: null, cpr_threshold: cprThreshold, cloMs, handoffNote });
           } else {
             ev = recordEvent('success', `[${laneTag}] → ${credTarget.model} (${ms}ms, ${transport})`, { model: credTarget.model, credentialId: safeCredentialId(cred.id), ms, lane: lane.id, taskHint, ...(clientLabel ? { client: clientLabel } : {}), requestId, matchedBy, degraded: isDegraded, degradedReason, attempts, decision, costBreakdown, cpr_score: null, cloMs: 0 });
           }
+          recordCapacityUsage(credTarget.provider, credTarget.model, cred.id, { requests: 1, tokens: 0 });
 
           const resHeaders = {
             'Content-Type': upstreamRes.headers.get('content-type') || 'application/json',
@@ -2649,6 +2980,12 @@ export function createSwitchProxy({
               ? 'anthropic-messages'
               : (useOpenAINativeResponses ? 'openai-responses' : 'openai-chat');
             sseState = await probeSseBeforeCommit(upstreamRes, { doStripThought, dialect: probeDialect });
+            if (isCascadeLane && sseState.committed) {
+              const committedCascade = { tier: i, evaluatedRules: [], triggeredReason: null, schemaErrors: [], accepted: true, escalated: false, escalatedTo: null, committed: true };
+              lastCascadeEvidence = committedCascade;
+              decision.inputs.cascade = committedCascade;
+              recordPromCascadeAttempt(lane.id, i, 'accepted', true);
+            }
             if (!sseState.committed) {
               try { Promise.resolve(sseState.reader?.cancel?.()).catch(() => {}); } catch {}
               if (sseState.reasoningDropped) reasoningStateDropped = true;
@@ -2718,8 +3055,11 @@ export function createSwitchProxy({
             ? parseRetryAfterMs(upstreamRes.headers.get('retry-after'), fallbackQuotaCd, errorText, { maxCooldownMs: maxQuotaCd })
             : parseRetryAfterMs(upstreamRes.headers.get('retry-after'), credTarget.cooldownMs, errorText);
           const dailyFloorMs = Math.min(fallbackQuotaCd, 900_000);
+          const utcResetMs = (isQuota && cls.quotaWindow === 'daily' && config.alignDailyQuotaToUtcReset)
+            ? Math.min(maxQuotaCd, Math.max(0, Date.parse(nextUtcResetIso(now())) - now()))
+            : 0;
           const retryMs = (isQuota && cls.quotaWindow === 'daily')
-            ? Math.max(rawRetryMs, dailyFloorMs)
+            ? Math.max(rawRetryMs, dailyFloorMs, utcResetMs)
             : rawRetryMs;
           const hitAt = now();
           cooldownUntil.set(credKey, hitAt + retryMs);
@@ -4620,6 +4960,14 @@ export function createSwitchProxy({
         continuityThresholds: (Array.isArray(config.lanes) ? config.lanes : []).map((l) => ({ route: l.id, threshold: Number.isFinite(Number(l.cprThreshold)) ? Number(l.cprThreshold) : 0.5 })),
         continuityOverheadSecondsTotal: Array.from(laneStats.entries()).map(([route, s]) => ({ route, seconds: Number(s.cloMsTotal || 0) / 1000 })),
         continuityOverheadSeconds: cloSamplesSec,
+        cascadeAttempts: Array.from(promCascadeAttempts.values()),
+        cascadeAcceptance: Array.from(promCascadeAcceptance.values()).map((row) => ({
+          route: row.route,
+          tier: row.tier,
+          rate: row.total > 0 ? row.accepted / row.total : 0,
+        })),
+        hedgeFired: Array.from(promHedgeFired.values()),
+        hedgeWon: Array.from(promHedgeWon.values()),
       });
       res.writeHead(200, { 'Content-Type': PROMETHEUS_CONTENT_TYPE });
       res.end(body);
@@ -5142,7 +5490,7 @@ ${V3_TOP_BAR}
             </svg>
             <h1>SUB/SWITCH</h1>
           </a>
-          <span id="app-version" class="badge">v3.5.0</span>
+          <span id="app-version" class="badge">v3.7.0</span>
           <a id="update-pill" class="badge" href="#" target="_blank" rel="noopener noreferrer" style="display:none;text-decoration:none;border-color:rgba(251,191,36,0.55);color:var(--amber);background:rgba(251,191,36,0.1);"></a>
           <button type="button" class="mini" onclick="toggleAbout()">? About</button>
         </div>
@@ -5573,7 +5921,7 @@ ${V3_MARKUP}
 
     function render(data) {
       lastHealth = data;
-      document.getElementById('app-version').textContent = 'v' + (data.system?.version || '3.5.0');
+      document.getElementById('app-version').textContent = 'v' + (data.system?.version || '3.7.0');
       const updPill = document.getElementById('update-pill');
       if (data.update && data.update.updateAvailable && data.update.latestVersion) {
         updPill.style.display = 'inline-flex';

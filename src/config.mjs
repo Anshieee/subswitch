@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { normalizeCascadeConfig } from './cascade.mjs';
 
 export const SAFE_LABEL_RE = /^[a-z][a-z0-9._-]{0,23}$/i;
 export const KEY_PREFIX_RE = /^(sk-|sk_|gsk_|sk-ant-|sk-or-|AIza|cf-|hf_|glpat-)/i;
@@ -170,6 +171,8 @@ function normalizeStrategy(val) {
   if (s === 'round_robin') return 'round_robin';
   if (s === 'cheapest_healthy') return 'cheapest_healthy';
   if (s === 'fastest_healthy') return 'fastest_healthy';
+  if (s === 'quota_headroom') return 'quota_headroom';
+  if (s === 'cascade') return 'cascade';
   return 'auto';
 }
 
@@ -448,6 +451,9 @@ export function normalizeProvider(raw) {
     apiKeyEnv: String(raw.apiKeyEnv ?? builtin?.apiKeyEnv ?? `${id.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_API_KEY`).trim(),
     ...(apiKeys.length > 0 ? { apiKeys } : {}),
     ...(maxCredentialAttempts ? { maxCredentialAttempts } : {}),
+    ...(raw.quotaLimits && typeof raw.quotaLimits === 'object' && !Array.isArray(raw.quotaLimits)
+      ? { quotaLimits: raw.quotaLimits }
+      : {}),
     accountIdEnv: raw.accountIdEnv || builtin?.accountIdEnv || '',
     color,
     quirks: {
@@ -525,6 +531,8 @@ export function normalizeLane(raw, idx = 0) {
     ...(raw.maxFallbackCostMultiple !== undefined && Number.isFinite(Number(raw.maxFallbackCostMultiple)) && Number(raw.maxFallbackCostMultiple) > 0
       ? { maxFallbackCostMultiple: Number(raw.maxFallbackCostMultiple) }
       : {}),
+    ...(raw.cascade && typeof raw.cascade === 'object' ? { cascade: normalizeCascadeConfig(raw.cascade) } : {}),
+    ...(Number.isFinite(Number(raw.hedgeAfterMs)) && Number(raw.hedgeAfterMs) > 0 ? { hedgeAfterMs: Math.round(Number(raw.hedgeAfterMs)) } : {}),
     ...(raw.sessionAffinity === true ? { sessionAffinity: true } : {}),
     ...(typeof raw.continuityPolicy === 'string' && ['preserve', 'best-effort', 'stateless-only'].includes(raw.continuityPolicy.toLowerCase())
       ? { continuityPolicy: raw.continuityPolicy.toLowerCase() }
@@ -635,6 +643,7 @@ export function normalizeConfig(raw = {}) {
     maxQuotaCooldownMs: Number.isFinite(Number(raw.maxQuotaCooldownMs)) && Number(raw.maxQuotaCooldownMs) >= 1000
       ? Math.min(MAX_QUOTA_COOLDOWN_TTL_MS, Math.round(Number(raw.maxQuotaCooldownMs)))
       : MAX_QUOTA_COOLDOWN_TTL_MS,
+    alignDailyQuotaToUtcReset: Boolean(raw.alignDailyQuotaToUtcReset),
     cooldownOn503: raw.cooldownOn503 !== false,
     cooldown503Ms: Number.isFinite(Number(raw.cooldown503Ms)) && Number(raw.cooldown503Ms) >= 1000
       ? Math.min(3_600_000, Math.round(Number(raw.cooldown503Ms)))
@@ -671,6 +680,8 @@ export function normalizeConfig(raw = {}) {
     taskRules,
     admission,
     modelCapabilities: normalizeModelCapabilities(raw.modelCapabilities),
+    ...(raw.catalogProvenance && typeof raw.catalogProvenance === 'object' ? { catalogProvenance: raw.catalogProvenance } : {}),
+    ...(raw.statusMonitor && typeof raw.statusMonitor === 'object' ? { statusMonitor: raw.statusMonitor } : {}),
   };
 }
 

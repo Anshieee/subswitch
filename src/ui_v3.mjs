@@ -909,7 +909,13 @@ export const V3_SCRIPT = `
       const costPrev = l.costPreview && Number.isFinite(Number(l.costPreview.minUsd)) && Number.isFinite(Number(l.costPreview.maxUsd))
         ? ' · est. $' + Number(l.costPreview.minUsd).toFixed(4) + '–$' + Number(l.costPreview.maxUsd).toFixed(4) + ' for this request'
         : '';
-      return '<div style="padding:10px 0;border-bottom:1px solid var(--border);"><div style="display:flex;align-items:center;flex-wrap:wrap;gap:4px;"><strong>' + escHtml(l.label || l.id) + '</strong> <span class="v3-muted" style="margin:0;">(' + escHtml(l.id) + ' · ' + escHtml(l.strategy || 'auto') + costPrev + ')</span>' + spark + '</div><div class="v3-pill-row">' + (pills || '<span class="v3-muted">Empty chain</span>') + '</div><div class="v3-muted" style="margin:0;">' + preview + '</div></div>';
+      const divWarnings = (v3HealthCache.diversity && v3HealthCache.diversity[l.id] && Array.isArray(v3HealthCache.diversity[l.id].warnings))
+        ? v3HealthCache.diversity[l.id].warnings
+        : [];
+      const divHtml = divWarnings.length > 0
+        ? '<div class="v3-pill-row" style="margin-top:4px;">' + divWarnings.map((w) => '<span class="v3-pill" style="background:rgba(245,158,11,0.12);border-color:rgba(245,158,11,0.45);color:#f59e0b;font-size:11px;">⚠ ' + escHtml(w) + '</span>').join(' ') + '</div>'
+        : '';
+      return '<div style="padding:10px 0;border-bottom:1px solid var(--border);"><div style="display:flex;align-items:center;flex-wrap:wrap;gap:4px;"><strong>' + escHtml(l.label || l.id) + '</strong> <span class="v3-muted" style="margin:0;">(' + escHtml(l.id) + ' · ' + escHtml(l.strategy || 'auto') + costPrev + ')</span>' + spark + '</div><div class="v3-pill-row">' + (pills || '<span class="v3-muted">Empty chain</span>') + '</div><div class="v3-muted" style="margin:0;">' + preview + '</div>' + divHtml + '</div>';
     }).join('');
     updateDiffBar();
     v3RenderAdvancedRoutes();
@@ -1019,6 +1025,7 @@ export const V3_SCRIPT = `
       ['p95 TTFT', p95 + 'ms', v3DeltaText(p95, prev.p95, 'ms'), spark],
       ['Cache hit rate', hitPct.toFixed(1) + '%', v3DeltaText(hitPct, prev.hitPct, '%'), ''],
       ['Continuity', ms.cprRate !== null && ms.cprRate !== undefined ? (Number(ms.cprRate) * 100).toFixed(1) + '%' : 'n/a', 'CLO median ' + Math.round(Number(ms.cloMedianMs || 0)) + 'ms', v3SparklineSvg((ms.cprSparkline || []).map((v) => Number(v) * 100))],
+      ['Capacity', d.capacity ? d.capacity.reachable + '/' + d.capacity.listed + ' ready' : 'n/a', d.capacity ? d.capacity.exhausted + ' exhausted · reset ' + String(d.capacity.nextUtcResetAt || '').slice(11, 16) + 'Z' : '', ''],
     ];
     cardsEl.innerHTML = cards.map(([lbl, val, delta, sp]) =>
       '<div class="v3-metric-card"><div class="v3-metric-label">' + escHtml(lbl) + '</div><div class="v3-metric-val">' + escHtml(String(val)) + '</div><div class="v3-metric-delta">' + escHtml(delta) + '</div>' + sp + '</div>'

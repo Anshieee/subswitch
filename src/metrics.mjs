@@ -95,6 +95,10 @@ export function formatPrometheusMetrics({
   continuityThresholds = [],
   continuityOverheadSecondsTotal = [],
   continuityOverheadSeconds = [],
+  cascadeAttempts = [],
+  cascadeAcceptance = [],
+  hedgeFired = [],
+  hedgeWon = [],
   ringBufferMax = DEFAULT_RING_BUFFER_MAX,
 } = {}) {
   const lines = [];
@@ -221,6 +225,41 @@ export function formatPrometheusMetrics({
     `Measured continuity latency overhead in seconds on failover requests (bounded ring buffer, last ${ringBufferMax} samples).`,
     continuityOverheadSeconds,
   );
+
+  lines.push('# HELP subswitch_cascade_attempts_total Total deterministic cascade tier evaluations by route, tier, and reason.');
+  lines.push('# TYPE subswitch_cascade_attempts_total counter');
+  for (const row of cascadeAttempts) {
+    const labels = formatLabels({
+      route: row.route || 'unknown',
+      tier: String(row.tier ?? 0),
+      reason: row.reason || 'accepted',
+    });
+    lines.push(`subswitch_cascade_attempts_total${labels} ${Math.max(0, Number(row.count) || 0)}`);
+  }
+
+  lines.push('# HELP subswitch_cascade_acceptance_rate Acceptance rate per route and cascade tier.');
+  lines.push('# TYPE subswitch_cascade_acceptance_rate gauge');
+  for (const row of cascadeAcceptance) {
+    const labels = formatLabels({
+      route: row.route || 'unknown',
+      tier: String(row.tier ?? 0),
+    });
+    lines.push(`subswitch_cascade_acceptance_rate${labels} ${Math.max(0, Math.min(1, Number(row.rate) || 0)).toFixed(4)}`);
+  }
+
+  lines.push('# HELP subswitch_hedge_fired_total Total hedged deadline secondary attempts fired per route.');
+  lines.push('# TYPE subswitch_hedge_fired_total counter');
+  for (const row of hedgeFired) {
+    const labels = formatLabels({ route: row.route || 'unknown' });
+    lines.push(`subswitch_hedge_fired_total${labels} ${Math.max(0, Number(row.count) || 0)}`);
+  }
+
+  lines.push('# HELP subswitch_hedge_won_total Total hedged deadline requests won by the secondary attempt per route.');
+  lines.push('# TYPE subswitch_hedge_won_total counter');
+  for (const row of hedgeWon) {
+    const labels = formatLabels({ route: row.route || 'unknown' });
+    lines.push(`subswitch_hedge_won_total${labels} ${Math.max(0, Number(row.count) || 0)}`);
+  }
 
   return `${lines.join('\n')}\n`;
 }

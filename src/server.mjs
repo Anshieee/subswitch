@@ -20,6 +20,8 @@ import { validateConfig } from './validate.mjs';
 import { replayJsonlRecords } from './replay.mjs';
 import { buildTrustBoundaryReport, verifyAuditLogFile } from './security.mjs';
 import { createFaultInjectingFetch, FAULT_MODES } from './faults.mjs';
+import { auditChainDiversity } from './diversity.mjs';
+import { checkCatalogProvenance } from './catalog.mjs';
 
 const APP_VERSION = '3.5.0';
 
@@ -27,6 +29,7 @@ const envFilePath = path.resolve(process.env.ENV_FILE_PATH || '.env');
 const configFilePath = path.resolve(process.env.CONFIG_FILE_PATH || './data/config.json');
 const eventsFilePath = path.resolve(process.env.EVENTS_FILE_PATH || './data/events.json');
 const cooldownsFilePath = path.resolve(process.env.COOLDOWNS_FILE_PATH || './data/cooldowns.json');
+const capacityFilePath = path.resolve(process.env.CAPACITY_FILE_PATH || './data/capacity.json');
 
 const fileEnv = readEnvFile(envFilePath);
 const mergedEnv = { ...process.env, ...fileEnv };
@@ -136,6 +139,21 @@ if (process.argv.includes('--check')) {
     console.log(`[check]   private-target: ${p.provider} -> ${p.baseUrl} (${p.note})`);
   }
   console.log(`[check] Tool ledger: maxEntries=${candidate.toolLedgerMaxEntries ?? 2000}, ttlMs=${candidate.toolLedgerTtlMs ?? 3_600_000}, orphanThresholdMs=${candidate.toolLedgerOrphanThresholdMs ?? 120_000}`);
+  const provCheck = checkCatalogProvenance(candidate.catalogProvenance);
+  for (const w of provCheck.warnings) console.warn(`[check] WARN: ${w}`);
+  const provMap = new Map((Array.isArray(candidate.providers) ? candidate.providers : []).map((pr) => [pr.id, pr]));
+  for (const lane of (Array.isArray(candidate.lanes) ? candidate.lanes : [])) {
+    const resolved = (Array.isArray(lane.models) ? lane.models : []).map((spec) => {
+      const s = String(spec || '');
+      const colon = s.indexOf(':');
+      const pid = colon > 0 ? s.slice(0, colon) : 'gemini';
+      const model = colon > 0 ? s.slice(colon + 1) : s;
+      const prov = provMap.get(pid);
+      return { provider: pid, model, baseUrl: prov?.baseUrl || '', credentials: [{ id: prov?.apiKeyEnv || 'default' }] };
+    });
+    const div = auditChainDiversity(resolved, { laneId: lane.id });
+    for (const w of div.warnings) console.warn(`[check] WARN [diversity:${lane.id}] (score=${div.score}): ${w}`);
+  }
   if (result.ok) {
     const _lanesN = Array.isArray(candidate.lanes) ? candidate.lanes.length : 0;
     const _provsN = Array.isArray(candidate.providers) ? candidate.providers.length : 0;
@@ -220,6 +238,8 @@ const initialCooldowns = (() => {
   return active;
 })();
 
+const initialCapacity = readJsonFile(capacityFilePath, null);
+
 const updateCheckEnabled = String(mergedEnv.SUBSWITCH_UPDATE_CHECK || 'false').toLowerCase() === 'true';
 const updateChecker = createUpdateChecker({
   currentVersion: APP_VERSION,
@@ -232,6 +252,7 @@ const { server, gracefulShutdown } = createSwitchProxy({
   initialSecrets,
   initialEvents,
   initialCooldowns,
+  initialCapacity,
   proxyApiKey: mergedEnv.PROXY_API_KEY || '',
   adminPassword: mergedEnv.ADMIN_PASSWORD || '',
   port,
@@ -255,6 +276,7 @@ const { server, gracefulShutdown } = createSwitchProxy({
   onSaveSecrets: (updates) => writeEnvFile(envFilePath, updates),
   onEventsChange: (events) => writeJsonFile(eventsFilePath, events),
   onCooldownsChange: (cooldowns) => writeJsonFile(cooldownsFilePath, cooldowns || {}),
+  onCapacityChange: (cap) => writeJsonFile(capacityFilePath, cap || {}),
 });
 
 server.listen(port, host, () => {

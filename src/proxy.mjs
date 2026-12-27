@@ -56,7 +56,7 @@ import {
   createChatToResponsesStreamTranslator,
 } from './responses_ir.mjs';
 
-const APP_VERSION = '3.8.0';
+const APP_VERSION = '3.8.1';
 
 const ALLOWED_OPENAI_CHAT_FIELDS = new Set([
   'model',
@@ -608,6 +608,29 @@ export function applyCooldownJitter(ms, { jitterPct = 0.25, rand = Math.random, 
  * Treats future header values as a floor, adds positive jitter (never retries earlier),
  * and clamps to maxCooldownMs.
  */
+export function parseResetHeaderMs(headers) {
+  if (!headers || typeof headers.get !== 'function') return null;
+  const raw = String(headers.get('x-ratelimit-reset-requests') || headers.get('x-ratelimit-reset-tokens') || '').trim().toLowerCase();
+  if (!raw) return null;
+  const plainSec = Number(raw);
+  if (Number.isFinite(plainSec) && plainSec > 0) return Math.ceil(plainSec * 1000);
+  let totalMs = 0;
+  let matched = false;
+  const re = /(\d+(?:\.\d+)?)\s*(ms|d|h|m|s)/g;
+  let m;
+  while ((m = re.exec(raw)) !== null) {
+    matched = true;
+    const n = Number(m[1]);
+    const u = m[2];
+    if (u === 'ms') totalMs += n;
+    else if (u === 's') totalMs += n * 1000;
+    else if (u === 'm') totalMs += n * 60_000;
+    else if (u === 'h') totalMs += n * 3_600_000;
+    else if (u === 'd') totalMs += n * 86_400_000;
+  }
+  return matched && totalMs > 0 ? Math.ceil(totalMs) : null;
+}
+
 export function parseRetryAfterMs(
   retryAfterHeader,
   fallbackMs,
@@ -1145,7 +1168,7 @@ export function createSwitchProxy({
   }
 
 
-  const EXPOSE_SWITCH_HEADERS = 'x-switch-request-id, x-switch-matched-by, x-switch-provider, x-switch-model-used, x-switch-fallback, x-switch-chain-index, x-switch-degraded, x-switch-degraded-reason, x-switch-continuity, x-switch-continuity-reason, x-switch-lineage, x-switch-lineage-source, x-switch-idempotency-token, x-switch-deduped-tool-results, x-switch-affinity, x-switch-trace-id, x-switch-ttft-ms, x-switch-shed, x-switch-inbound-dialect, x-switch-translated';
+  const EXPOSE_SWITCH_HEADERS = 'x-switch-request-id, x-switch-matched-by, x-switch-provider, x-switch-model-used, x-switch-fallback, x-switch-chain-index, x-switch-degraded, x-switch-degraded-reason, x-switch-continuity, x-switch-continuity-reason, x-switch-lineage, x-switch-lineage-source, x-switch-idempotency-token, x-switch-deduped-tool-results, x-switch-affinity, x-switch-trace-id, x-switch-ttft-ms, x-switch-shed, x-switch-inbound-dialect, x-switch-translated, x-switch-policy-warning, x-switch-policy-violation, x-switch-handoff-note';
 
   function validateToolCallArgs(lane, toolName, rawArgs) {
     const policies = Array.isArray(lane?.toolPolicy) ? lane.toolPolicy : [];
@@ -2517,7 +2540,12 @@ export function createSwitchProxy({
             const hedgeAllowedByCost = Boolean(hedgeCred) && (
               !hedgeCostInfo.known || (cumulativeEstimatedSpend + (Number(hedgeCostInfo.estimatedCost) || 0)) <= maxSpendCap
             );
-            if (!hedgeAllowedByCost) {
+            const hedgeAllowedByPolicy = !config.policy || evaluatePolicy(config.policy, {
+              provider: hedgeCandidate.provider,
+              requestCostUsd: hedgeCostInfo.known ? hedgeCostInfo.estimatedCost : undefined,
+              baselineCostUsd: baselineCost,
+            }).ok;
+            if (!hedgeAllowedByCost || !hedgeAllowedByPolicy) {
               upstreamRes = await fetchImpl(upstreamUrl, { method: 'POST', headers, body: outgoingBody, signal: controller.signal });
             } else {
               const hedgeTarget = { ...hedgeCandidate, apiKey: hedgeCred.key, credentialId: hedgeCred.id };
@@ -2529,6 +2557,14 @@ export function createSwitchProxy({
               const hedgeBody = JSON.stringify(sanitizePayloadForTarget(payload, hedgeTarget, lane));
               let hedgeTimer = null;
               let hedgeFired = false;
+              let hedgeLossRecorded = false;
+              const recordHedgeLoss = () => {
+                if (!hedgeFired || hedgeLossRecorded) return;
+                hedgeLossRecorded = true;
+                const hc = hedgeCostInfo.known ? Number(hedgeCostInfo.estimatedCost) || 0 : 0;
+                chainAttemptCosts.push({ provider: hedgeTarget.provider, model: hedgeTarget.model, usd: hc });
+                recordPromHedge(lane.id, false);
+              };
               const primaryPromise = fetchImpl(upstreamUrl, { method: 'POST', headers, body: outgoingBody, signal: controller.signal })
                 .then((res) => ({ kind: 'primary', res }));
               const raced = await new Promise((resolve, reject) => {
@@ -2543,9 +2579,7 @@ export function createSwitchProxy({
                       settled = true;
                       if (hedgeFired) {
                         try { hedgeController.abort(); } catch {}
-                        const hc = hedgeCostInfo.known ? Number(hedgeCostInfo.estimatedCost) || 0 : 0;
-                        chainAttemptCosts.push({ provider: hedgeTarget.provider, model: hedgeTarget.model, usd: hc });
-                        recordPromHedge(lane.id, false);
+                        recordHedgeLoss();
                         hedgeEvidence = { fired: true, hedgeAfterMs, winner: 'primary', primaryModel: credTarget.model, hedgeModel: hedgeTarget.model };
                       }
                       resolve(val);
@@ -2558,6 +2592,7 @@ export function createSwitchProxy({
                       if (!settled) { settled = true; reject(err); }
                     } else if (hedgeDone && !settled) {
                       settled = true;
+                      recordHedgeLoss();
                       reject(primaryErr || hedgeErr);
                     }
                   }
@@ -2585,6 +2620,7 @@ export function createSwitchProxy({
                       hedgeErr = err;
                       if (primaryErr && !settled) {
                         settled = true;
+                        recordHedgeLoss();
                         reject(primaryErr);
                       }
                     });
@@ -2714,7 +2750,12 @@ export function createSwitchProxy({
               const nextCandidate = i < orderedCandidates.length - 1 ? orderedCandidates[i + 1] : null;
               const nextCostInfo = nextCandidate ? estimateTargetCost(nextCandidate, lane, inputTokensForCost, outputMarginForCost) : { known: false, estimatedCost: null };
               const nextAllowedByCost = !nextCostInfo.known || (cumulativeEstimatedSpend + (Number(nextCostInfo.estimatedCost) || 0)) <= maxSpendCap;
-              if (!evalRes.accepted && evalRes.escalated && cascadeEscalations < cascadeMaxEscalations && nextCandidate && nextAllowedByCost) {
+              const nextAllowedByPolicy = !nextCandidate || !config.policy || evaluatePolicy(config.policy, {
+                provider: nextCandidate.provider,
+                requestCostUsd: nextCostInfo.known ? nextCostInfo.estimatedCost : undefined,
+                baselineCostUsd: baselineCost,
+              }).ok;
+              if (!evalRes.accepted && evalRes.escalated && cascadeEscalations < cascadeMaxEscalations && nextCandidate && nextAllowedByCost && nextAllowedByPolicy) {
                 cascadeEscalations += 1;
                 evalRes.escalatedTo = nextCandidate.model;
                 lastCascadeEvidence = evalRes;
@@ -2829,7 +2870,7 @@ export function createSwitchProxy({
                 matchedRule: meta.matchedRule || null,
                 taskHint: taskHint || null,
               },
-              candidates: targetStates.map((ts) => ({
+              candidates: targetStates.slice(0, 50).map((ts) => ({
                 provider: ts.provider,
                 model: ts.model,
                 status: ts.status === 'ready' ? 'eligible' : ts.status,
@@ -2864,7 +2905,7 @@ export function createSwitchProxy({
                 state: affinityOutcome,
                 key: sanitizeAffinityKey(sessionAffinityKey),
               },
-              cooldowns: decisionCooldowns,
+              cooldowns: decisionCooldowns.slice(0, 50),
               strategy: {
                 name: stratMeta.strategy,
                 coldStart: stratMeta.coldStart,
@@ -2884,6 +2925,12 @@ export function createSwitchProxy({
               },
             },
           };
+
+          if (Buffer.byteLength(JSON.stringify(decision.inputs), 'utf8') > 16_384) {
+            if (Array.isArray(decision.inputs.candidates)) decision.inputs.candidates = decision.inputs.candidates.slice(0, 10);
+            if (Array.isArray(decision.inputs.cooldowns)) decision.inputs.cooldowns = decision.inputs.cooldowns.slice(0, 10);
+            decision.inputs.truncated = true;
+          }
 
           emitJsonlLog({
             requestId,
@@ -2986,6 +3033,7 @@ export function createSwitchProxy({
             if (continuityReason) ev.continuityReason = continuityReason;
           }
           if (degradedReason) resHeaders['x-switch-degraded-reason'] = degradedReason;
+          if (ev && ev.handoffNote) resHeaders['x-switch-handoff-note'] = String(ev.handoffNote).replace(/[\r\n]+/g, ' ').slice(0, 200);
           if (upstreamRes.headers.get('cache-control')) resHeaders['Cache-Control'] = upstreamRes.headers.get('cache-control');
 
           if (decision.inputs.policy) {
@@ -3002,6 +3050,7 @@ export function createSwitchProxy({
                   'X-Proxy-Lane': lane.id,
                   'x-switch-request-id': requestId,
                   'x-switch-policy-violation': violIds,
+                  'Access-Control-Expose-Headers': EXPOSE_SWITCH_HEADERS,
                 },
                 body: JSON.stringify({
                   error: {
@@ -3033,10 +3082,27 @@ export function createSwitchProxy({
               try { Promise.resolve(sseState.reader?.cancel?.()).catch(() => {}); } catch {}
               if (sseState.reasoningDropped) reasoningStateDropped = true;
               lastDegradedReason = sseState.reason;
+              if (isCascadeLane) {
+                const emptyEv = {
+                  tier: i,
+                  evaluatedRules: ['empty_output'],
+                  triggeredReason: 'empty_output',
+                  schemaErrors: [],
+                  accepted: false,
+                  escalated: i < orderedCandidates.length - 1,
+                  escalatedTo: i < orderedCandidates.length - 1 ? orderedCandidates[i + 1]?.model || null : null,
+                  committed: false,
+                };
+                lastCascadeEvidence = emptyEv;
+                decision.inputs.cascade = emptyEv;
+                recordPromCascadeAttempt(lane.id, i, 'empty_output', false);
+              }
               const failMs = now() - attemptStarted;
               recordModelError(lane.id, credTarget.model);
-              cooldownUntil.set(cooldownKey(credTarget), now() + applyCooldownJitter(Math.max(5000, Math.min(30_000, Number(config.cooldown503Ms) || 30_000))));
-              persistCooldowns();
+              if (!(isCascadeLane && sseState.reason === 'empty_stream')) {
+                cooldownUntil.set(cooldownKey(credTarget), now() + applyCooldownJitter(Math.max(5000, Math.min(30_000, Number(config.cooldown503Ms) || 30_000))));
+                persistCooldowns();
+              }
               const sseFailCost = targetCost && targetCost.known ? Number(targetCost.estimatedCost) || 0 : 0;
               chainAttemptCosts.push({ provider: credTarget.provider, model: credTarget.model, usd: sseFailCost });
               attempts.push({ provider: credTarget.provider, model: credTarget.model, credentialId: cred.id, status: 502, errorClass: ERROR_CLASSES.TRANSIENT_UPSTREAM, latencyMs: failMs, cooldownTriggered: true, reason: sseState.reason, estimatedCost: sseFailCost });
@@ -3098,11 +3164,19 @@ export function createSwitchProxy({
             ? parseRetryAfterMs(upstreamRes.headers.get('retry-after'), fallbackQuotaCd, errorText, { maxCooldownMs: maxQuotaCd })
             : parseRetryAfterMs(upstreamRes.headers.get('retry-after'), credTarget.cooldownMs, errorText);
           const dailyFloorMs = Math.min(fallbackQuotaCd, 900_000);
-          const utcResetMs = (isQuota && cls.quotaWindow === 'daily' && config.alignDailyQuotaToUtcReset)
+          const resetHintMs = (isQuota && cls.quotaWindow === 'daily' && config.alignDailyQuotaToUtcReset)
+            ? parseResetHeaderMs(upstreamRes.headers)
+            : null;
+          const rawUtcResetMs = (isQuota && cls.quotaWindow === 'daily' && config.alignDailyQuotaToUtcReset)
             ? Math.min(maxQuotaCd, Math.max(0, Date.parse(nextUtcResetIso(now())) - now()))
             : 0;
+          const utcResetMs = rawUtcResetMs > 20 * 3_600_000
+            ? Math.min(rawUtcResetMs, dailyFloorMs * 2)
+            : rawUtcResetMs;
           const retryMs = (isQuota && cls.quotaWindow === 'daily')
-            ? Math.max(rawRetryMs, dailyFloorMs, utcResetMs)
+            ? (resetHintMs !== null
+                ? Math.min(maxQuotaCd, Math.max(120_000, resetHintMs))
+                : Math.max(rawRetryMs, dailyFloorMs, utcResetMs))
             : rawRetryMs;
           const hitAt = now();
           cooldownUntil.set(credKey, hitAt + retryMs);
@@ -5597,7 +5671,7 @@ ${V3_TOP_BAR}
             </svg>
             <h1>SUB/SWITCH</h1>
           </a>
-          <span id="app-version" class="badge">v3.8.0</span>
+          <span id="app-version" class="badge">v3.8.1</span>
           <a id="update-pill" class="badge" href="#" target="_blank" rel="noopener noreferrer" style="display:none;text-decoration:none;border-color:rgba(251,191,36,0.55);color:var(--amber);background:rgba(251,191,36,0.1);"></a>
           <button type="button" class="mini" onclick="toggleAbout()">? About</button>
         </div>
@@ -6028,7 +6102,7 @@ ${V3_MARKUP}
 
     function render(data) {
       lastHealth = data;
-      document.getElementById('app-version').textContent = 'v' + (data.system?.version || '3.8.0');
+      document.getElementById('app-version').textContent = 'v' + (data.system?.version || '3.8.1');
       const updPill = document.getElementById('update-pill');
       if (data.update && data.update.updateAvailable && data.update.latestVersion) {
         updPill.style.display = 'inline-flex';

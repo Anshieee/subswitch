@@ -56,7 +56,7 @@ import {
   createChatToResponsesStreamTranslator,
 } from './responses_ir.mjs';
 
-const APP_VERSION = '3.8.2';
+const APP_VERSION = '3.9.0';
 
 const ALLOWED_OPENAI_CHAT_FIELDS = new Set([
   'model',
@@ -5694,7 +5694,7 @@ ${V3_TOP_BAR}
             </svg>
             <h1>SUB/SWITCH</h1>
           </a>
-          <span id="app-version" class="badge">v3.8.2</span>
+          <span id="app-version" class="badge">v3.9.0</span>
           <a id="update-pill" class="badge" href="#" target="_blank" rel="noopener noreferrer" style="display:none;text-decoration:none;border-color:rgba(251,191,36,0.55);color:var(--amber);background:rgba(251,191,36,0.1);"></a>
           <button type="button" class="mini" onclick="toggleAbout()">? About</button>
         </div>
@@ -6125,7 +6125,7 @@ ${V3_MARKUP}
 
     function render(data) {
       lastHealth = data;
-      document.getElementById('app-version').textContent = 'v' + (data.system?.version || '3.8.2');
+      document.getElementById('app-version').textContent = 'v' + (data.system?.version || '3.9.0');
       const updPill = document.getElementById('update-pill');
       if (data.update && data.update.updateAvailable && data.update.latestVersion) {
         updPill.style.display = 'inline-flex';

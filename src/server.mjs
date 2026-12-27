@@ -17,7 +17,7 @@ import {
 import { createSwitchProxy } from './proxy.mjs';
 import { createUpdateChecker } from './updates.mjs';
 import { validateConfig } from './validate.mjs';
-import { replayJsonlRecords } from './replay.mjs';
+import { replayJsonlRecords, generateEvidenceReport } from './replay.mjs';
 import { buildTrustBoundaryReport, verifyAuditLogFile } from './security.mjs';
 import { createFaultInjectingFetch, FAULT_MODES } from './faults.mjs';
 import { auditChainDiversity } from './diversity.mjs';
@@ -25,7 +25,7 @@ import { checkCatalogProvenance } from './catalog.mjs';
 import { validatePolicyConfig } from './policy.mjs';
 import { loadCanaryProbes, loadCanaryState, saveCanaryState, runCanarySuite } from './canary.mjs';
 
-const APP_VERSION = '3.8.2';
+const APP_VERSION = '3.9.0';
 
 const envFilePath = path.resolve(process.env.ENV_FILE_PATH || '.env');
 const configFilePath = path.resolve(process.env.CONFIG_FILE_PATH || './data/config.json');
@@ -212,6 +212,13 @@ if (replayFlagIdx !== -1) {
   const rawCfg = readJsonFile(configFilePath, null);
   const candidate = rawCfg ?? loadOrMigrateConfig({ configFilePath, fileEnv, dryRun: true }).config;
   const asJson = process.argv.includes('--json');
+  const asReport = process.argv.includes('--report');
+  const outFlagIdx = process.argv.indexOf('--out');
+  const outPathArg = outFlagIdx !== -1 ? process.argv[outFlagIdx + 1] : '';
+  if (outFlagIdx !== -1 && (!outPathArg || outPathArg.startsWith('--'))) {
+    console.error('[replay] ERROR: Missing file path after --out <report.md>');
+    process.exit(2);
+  }
   let jsonlText = '';
   try {
     jsonlText = fs.readFileSync(absReplay, 'utf8');
@@ -220,9 +227,55 @@ if (replayFlagIdx !== -1) {
     process.exit(2);
   }
   const summary = replayJsonlRecords(candidate, jsonlText, { policy: policyObj });
-  if (policyFlagIdx !== -1 && summary.total === 0 && summary.skippedInvalid > 0) {
+  if ((policyFlagIdx !== -1 || asReport) && summary.total === 0 && summary.skippedInvalid > 0) {
     console.error(`[replay] ERROR: Malformed JSONL (${summary.skippedInvalid} invalid line(s), 0 valid)`);
     process.exit(2);
+  }
+  if (asReport) {
+    const gatePass = summary.mismatched === 0 && summary.policyFailed === 0;
+    if (asJson) {
+      const payload = {
+        version: APP_VERSION,
+        inputFile: replayFile,
+        gate: gatePass ? 'PASS' : 'FAIL',
+        total: summary.total,
+        matched: summary.matched,
+        mismatched: summary.mismatched,
+        skippedInvalid: summary.skippedInvalid,
+        policyPassed: summary.policyPassed,
+        policyWarned: summary.policyWarned,
+        policyFailed: summary.policyFailed,
+        topViolatedRules: summary.topViolatedRules,
+        estimatedCostDeltaUsd: summary.estimatedCostDeltaUsd,
+        evidence: summary.evidence,
+      };
+      const serialized = `${JSON.stringify(payload, null, 2)}\n`;
+      if (outPathArg) {
+        const absOut = path.resolve(outPathArg);
+        fs.mkdirSync(path.dirname(absOut), { recursive: true });
+        fs.writeFileSync(absOut, serialized, 'utf8');
+        console.log(`[replay] Wrote JSON evidence report to ${absOut}`);
+      } else {
+        process.stdout.write(serialized);
+      }
+    } else {
+      const md = generateEvidenceReport(summary, {
+        jsonlText,
+        policy: policyObj,
+        config: candidate,
+        version: APP_VERSION,
+        inputFile: replayFile,
+      });
+      if (outPathArg) {
+        const absOut = path.resolve(outPathArg);
+        fs.mkdirSync(path.dirname(absOut), { recursive: true });
+        fs.writeFileSync(absOut, md, 'utf8');
+        console.log(`[replay] Wrote evidence report to ${absOut}`);
+      } else {
+        process.stdout.write(md);
+      }
+    }
+    process.exit(gatePass ? 0 : 1);
   }
   if (asJson) {
     for (const r of summary.results) {
